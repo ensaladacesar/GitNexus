@@ -55,7 +55,12 @@ import {
 } from './implicit-object.js';
 import { CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES, cppConversionRank } from './conversion-rank.js';
 
-interface CapturedBaseEdge {
+interface EnclosingTemplates {
+  /** In Outer<T>::Base<U>, T belongs to Outer. Keep it out of Base's arguments. */
+  readonly enclosingArguments?: readonly string[];
+}
+
+interface CapturedBaseEdge extends EnclosingTemplates {
   readonly childName: string;
   readonly childQualifiedName?: string;
   readonly baseName: string;
@@ -66,7 +71,7 @@ interface CapturedBaseEdge {
   readonly isProtected?: true;
 }
 
-interface CapturedMemberUsing {
+interface CapturedMemberUsing extends EnclosingTemplates {
   readonly childName: string;
   readonly childQualifiedName?: string;
   readonly baseName: string;
@@ -76,7 +81,7 @@ interface CapturedMemberUsing {
   readonly visibility?: 'private' | 'protected';
 }
 
-interface ResolvedMemberUsing {
+interface ResolvedMemberUsing extends EnclosingTemplates {
   readonly baseDefId: string;
   readonly templateArguments?: string;
   readonly unique?: boolean;
@@ -195,7 +200,7 @@ const templateUsingNames = new Set<string>();
 let inheritedLookupCache = new Map<string, CachedInheritedLookup>();
 const possibleBaseNames = new Map<string, Set<string>>();
 const conversionClassIds = new Map<string, string>();
-interface ConversionParent {
+interface ConversionParent extends EnclosingTemplates {
   readonly id?: string;
   readonly templateArguments?: string;
   readonly isVirtual: boolean;
@@ -307,6 +312,7 @@ interface BasePath {
 interface TemplatePath {
   readonly wanted?: ArgumentList;
   readonly initial?: ArgumentList;
+  readonly enclosing?: readonly (ArgumentList | undefined)[];
   readonly scopes: ScopeResolutionIndexes;
   readonly argumentsOf: ReturnType<typeof templateArgumentKeys>;
 }
@@ -326,6 +332,7 @@ function inspectBasePaths(
   const subobjects = new Set<string>();
   let accessible = false;
   let matched: ArgumentList | undefined;
+  let injected: TemplatePath['enclosing'];
   let visits = 0;
   for (let current = pending.pop(); current; current = pending.pop()) {
     if (++visits > MAX_INHERITANCE_VISITS) return;
@@ -341,6 +348,21 @@ function inspectBasePaths(
   const unique = subobjects.size === 1;
   return unique && matched ? { accessible, unique, args: matched } : { accessible, unique };
 
+  function acceptsOwner(path: TemplatePath, current: BasePath, parent: ConversionParent) {
+    const expected = path.enclosing ?? injected;
+    if (expected) return matchesEnclosing(expected, path, current, parent);
+    // An injected template name is ambiguous if the two bases name
+    // different templates, even when just one has the requested arguments.
+    if (parent.enclosingArguments) {
+      const origin = path.scopes.defs.get(current.id);
+      if (!origin) return false;
+      injected = parent.enclosingArguments.map((args) =>
+        path.argumentsOf(undefined, args, origin, current.args),
+      );
+    }
+    return true;
+  }
+
   function enqueueParents(current: BasePath): boolean {
     const parents = conversionParents.get(current.id);
     if (!parents) return true;
@@ -348,6 +370,10 @@ function inspectBasePaths(
       const parent = parents[i];
       // An unresolved sibling could introduce another target subobject.
       if (!parent.id) return false;
+      if (parent.id === target && template?.wanted && !acceptsOwner(template, current, parent)) {
+        if (!template.enclosing) return false;
+        continue;
+      }
       const args = template && inheritedTemplateArguments(template, current, parent);
       pending.push({
         id: parent.id,
@@ -395,9 +421,15 @@ function normalizeTemplateSpacing(text: string): string {
 // Keep the written argument list, including <>. A base graph ID alone
 // cannot distinguish Base<int> from Base<float>.
 function templateArgumentsOf(type: string): string | undefined {
-  const open = type.indexOf('<');
+  const first = type.indexOf('<');
+  if (first < 0) return;
+  // The terminal name owns the arguments, even when its enclosing class
+  // is a template too. Skip scanning ordinary and namespace-qualified types.
+  const tail = type.includes('::', first) ? splitQualifiedSegments(type).at(-1) : type;
+  if (!tail) return;
+  const open = tail === type ? first : tail.indexOf('<');
   if (open < 0) return;
-  const args = type.slice(open);
+  const args = tail.slice(open);
   if (!/\s|\//.test(args)) return args;
   // Raw strings can contain unescaped quotes. Only trim the outer list
   // when the shared scanner cannot identify all literal boundaries.
@@ -417,6 +449,26 @@ function templateArgumentsOf(type: string): string | undefined {
     end = i + 1;
   }
   return result + normalizeTemplateSpacing(text.slice(start, end)) + text.slice(end);
+}
+
+function matchesEnclosing(
+  enclosing: NonNullable<TemplatePath['enclosing']>,
+  path: TemplatePath,
+  child: BasePath,
+  edge: ConversionParent,
+): boolean {
+  const actual = edge.enclosingArguments;
+  const { argumentsOf } = path;
+  if (!actual || enclosing.length !== actual.length) return false;
+  const origin = path.scopes.defs.get(child.id);
+  return (
+    !!origin &&
+    enclosing.every(
+      (wanted, i) =>
+        wanted &&
+        sameTemplateArguments(wanted, argumentsOf(undefined, actual[i], origin, child.args)),
+    )
+  );
 }
 
 /** Rebind at every hop. In Middle<A, B> : Derived<B>, the first parameter
@@ -462,7 +514,7 @@ function receiverTemplateArguments(
   return shape?.name === receiver.nodeId ? shape.args : undefined;
 }
 
-export interface QualifiedBaseTemplate {
+export interface QualifiedBaseTemplate extends EnclosingTemplates {
   readonly target: SymbolDefinition;
   readonly qualifier: string;
   /** A using-declaration binds arguments in the introducing class. */
@@ -504,7 +556,7 @@ function introducedArguments(
  * class alone cannot distinguish Base<int> from Base<float>. */
 export function cppMatchesClassTemplate(
   receiver: SymbolDefinition,
-  { target, qualifier, declaring, candidates, applied }: QualifiedBaseTemplate,
+  { target, qualifier, declaring, candidates, applied, enclosingArguments }: QualifiedBaseTemplate,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   resolve: ResolveArgument,
@@ -516,6 +568,7 @@ export function cppMatchesClassTemplate(
   const parents = conversionParents.get(receiver.nodeId);
   if (
     written &&
+    !enclosingArguments &&
     !candidates &&
     parents?.length === 1 &&
     parents[0].id === target.nodeId &&
@@ -528,14 +581,16 @@ export function cppMatchesClassTemplate(
   const argumentsOf =
     applied?.argumentsOf ?? templateArgumentKeys(scopes, resolve, cppTemplateParameterKind, shapes);
   const initial = receiverTemplateArguments(receiver, site, scopes, resolve, argumentsOf, shapes);
-  const pathArgs = { initial, scopes, argumentsOf };
   const wanted = declaring
-    ? introducedArguments(receiver, declaring, target, written, pathArgs)
+    ? introducedArguments(receiver, declaring, target, written, { initial, scopes, argumentsOf })
     : (applied?.wanted ?? argumentsOf(target, written));
   if (!wanted || wanted.includes(undefined)) return;
   const path = inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, {
-    ...pathArgs,
+    initial,
+    scopes,
+    argumentsOf,
     wanted,
+    enclosing: enclosingArguments?.map((args) => argumentsOf(undefined, args, declaring, initial)),
   });
   if (!path || !candidates || !shapes) return path;
   const selected = specializedBase(
@@ -897,6 +952,9 @@ function hasBaseNames(entry: Partial<CapturedBaseEdge> | undefined): boolean {
     typeof entry?.childName === 'string' &&
     typeof entry.baseName === 'string' &&
     (entry.childQualifiedName === undefined || typeof entry.childQualifiedName === 'string') &&
+    (entry.enclosingArguments === undefined ||
+      (Array.isArray(entry.enclosingArguments) &&
+        entry.enclosingArguments.every((arg) => typeof arg === 'string'))) &&
     (entry.baseQualifiedName === undefined || typeof entry.baseQualifiedName === 'string')
   );
 }
@@ -1215,7 +1273,12 @@ function introducedTemplate(
       const target = scopes.defs.get(entry.baseDefId);
       const declaring = scopes.defs.get(owner);
       if (!target || !declaring) return;
-      const base = { target, declaring, qualifier: entry.templateArguments };
+      const base = {
+        target,
+        declaring,
+        qualifier: entry.templateArguments,
+        enclosingArguments: entry.enclosingArguments,
+      };
       const match = select(receiver, base, site, scopes);
       if (!match) return;
       const result = {
@@ -1768,6 +1831,7 @@ function attachHierarchyAccess(
     links.push({
       id: parent?.nodeId,
       templateArguments: edge.templateArguments,
+      enclosingArguments: edge.enclosingArguments,
       isVirtual: edge.isVirtual === true,
       isPublic: edge.isPublic === true,
       isProtected: edge.isProtected,
@@ -1846,6 +1910,7 @@ function resolveMemberUsing(
   return {
     baseDefId: base.nodeId,
     templateArguments: using.templateArguments,
+    enclosingArguments: using.enclosingArguments,
     memberName: using.memberName,
     visibility: using.visibility,
   };
@@ -1953,14 +2018,13 @@ function captureBaseEdges(
       case 'type_identifier':
       case 'template_type':
       case 'qualified_identifier': {
-        const spelling = child.text;
-        const baseQualifiedName = qualifiedTypeName(spelling);
+        const parts = splitQualifiedSegments(child.text);
+        const baseQualifiedName = parts.map(stripTemplateSuffix).filter(Boolean).join('.');
         const baseName = baseQualifiedName.split('.').at(-1) ?? '';
         if (!baseName) break;
-        const templateArguments = templateArgumentsOf(spelling);
         output.push({
           ...baseNames(childName, childQualifiedName, baseName, baseQualifiedName),
-          ...(templateArguments && { templateArguments }),
+          ...baseArguments(parts),
           isVirtual,
           isPublic: access === 'public',
           ...(access === 'protected' && { isProtected: true }),
@@ -1986,10 +2050,9 @@ function parseMemberUsing(
   const baseQualifiedName = baseParts.join('.');
   if (baseName === '' || memberName === '') return undefined;
   const visibility = extractCppVisibility(node);
-  const templateArguments = templateArgumentsOf(parts.at(-2) ?? '');
   return {
     ...baseNames(childName, childQualifiedName, baseName, baseQualifiedName),
-    ...(templateArguments && { templateArguments }),
+    ...baseArguments(parts.slice(0, -1)),
     memberName,
     ...(visibility === 'private' || visibility === 'protected' ? { visibility } : {}),
   };
@@ -2036,11 +2099,51 @@ function qualifiedTypeName(value: string): string {
   return splitQualifiedSegments(value).map(stripTemplateSuffix).filter(Boolean).join('.');
 }
 
+function enclosingLists(parts: readonly string[]): string[] | undefined {
+  let lists: string[] | undefined;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const list = templateArgumentsOf(parts[i]);
+    if (list) {
+      lists ??= [];
+      lists.push(list);
+    }
+  }
+  return lists;
+}
+
+function baseArguments(parts: readonly string[]) {
+  const templateArguments = templateArgumentsOf(parts.at(-1) ?? '');
+  const enclosingArguments = enclosingLists(parts);
+  return {
+    ...(templateArguments && { templateArguments }),
+    ...(enclosingArguments && { enclosingArguments }),
+  };
+}
+
+// Resolve the class using its qualified name, then compare each written
+// argument list at the declaration and call sites.
+export function cppNestedTemplatePath(path: string) {
+  const first = path.indexOf('<');
+  if (first < 0 || !path.includes('::', first)) return;
+  const parts = splitQualifiedSegments(path);
+  const enclosingArguments = enclosingLists(parts);
+  if (!enclosingArguments) return;
+  const last = parts.length - 1;
+  const name = parts.map((part, i) => (i === last ? part : stripTemplateSuffix(part))).join('::');
+  return { name: path.startsWith('::') ? '::' + name : name, enclosingArguments };
+}
+
 function splitQualifiedSegments(value: string): string[] {
+  if (!value.includes('::')) return [value.trim()];
+  if (!value.includes('<'))
+    return value
+      .split('::')
+      .map((part) => part.trim())
+      .filter(Boolean);
   const parts: string[] = [];
   let angleDepth = 0;
   let segmentStart = 0;
-  for (let i = 0; i < value.length; i++) {
+  for (const i of syntaxOffsets(value)) {
     const char = value[i];
     if (char === '<') angleDepth++;
     else if (char === '>' && angleDepth > 0) angleDepth--;
@@ -2048,7 +2151,6 @@ function splitQualifiedSegments(value: string): string[] {
       const segment = value.slice(segmentStart, i).trim();
       if (segment !== '') parts.push(segment);
       segmentStart = i + 2;
-      i++;
     }
   }
   const tail = value.slice(segmentStart).trim();

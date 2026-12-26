@@ -207,6 +207,14 @@ export function templateArgumentKeys(
     return parsed.map(key);
   }
 
+  // [temp.arg.nontype] A later default sees the converted parameter.
+  // For <unsigned N, auto M = N>, M deduces unsigned even for A<1>.
+  function bindValue(owner: SymbolDefinition, i: number, arg: Argument | undefined) {
+    if (!arg?.isValue) return arg;
+    const id = boundIntegerId(arg.id, parameterKind(owner, i));
+    return id === arg.id ? arg : { ...arg, id };
+  }
+
   // Expand defaults at every template-id, including nested ones. A default
   // may refer to an earlier parameter, or lead back to itself in broken code.
   function fillDefaults(owner: SymbolDefinition, args: (Argument | undefined)[]): boolean {
@@ -217,7 +225,8 @@ export function templateArgumentKeys(
     expanding.add(owner.nodeId);
     for (let i = args.length; i < params.length; i++) {
       const fallback = params[i].defaultType;
-      args.push(fallback ? substitute('<' + fallback + '>', owner, args)?.[0] : undefined);
+      const arg = fallback ? substitute('<' + fallback + '>', owner, args)?.[0] : undefined;
+      args.push(bindValue(owner, i, arg));
     }
     expanding.delete(owner.nodeId);
     return true;
@@ -237,14 +246,9 @@ export function templateArgumentKeys(
     args: (Argument | undefined)[],
   ): ArgumentList | undefined {
     if (!owner) return args;
+    for (let i = 0; i < args.length; i++) args[i] = bindValue(owner, i, args[i]);
     if (!fillDefaults(owner, args)) return;
     if (owner.type === 'Typedef' && !validAliasArguments(owner, args)) return;
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i];
-      if (!arg?.isValue) continue;
-      const id = boundIntegerId(arg.id, parameterKind(owner, i));
-      if (id !== arg.id) args[i] = { ...arg, id };
-    }
     return args;
   }
 

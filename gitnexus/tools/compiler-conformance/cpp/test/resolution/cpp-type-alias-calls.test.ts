@@ -1306,6 +1306,125 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const conversionErrors = useFixture('cpp-template-conversion-errors', {
+    'main.cpp': `
+      // [temp.arg.nontype] The value alone does not identify an auto argument.
+      template<unsigned N, auto M = N> struct Count { void run(); };
+      struct Implicit : Count<1> {};
+      void defaultSigned(Implicit& v) { v.Count<1, 1>::run(); }
+      void defaultDifferent(Implicit& v) { v.Count<1, 2u>::run(); }
+      struct Explicit : Count<1, 1> {};
+      void explicitSigned(Explicit& v) { v.Count<1>::run(); }
+      template<int A, unsigned B = A, auto C = B> struct Series { void run(); };
+      struct Chain : Series<4> {};
+      void defaultChain(Chain& v) { v.Series<4, 4u, 4>::run(); }
+      template<bool Flag, auto Saved = Flag> struct Gate { void run(); };
+      struct Open : Gate<1> {};
+      void boolean(Open& v) { v.Gate<1, 1>::run(); }
+      template<char C, auto Saved = C> struct Mark { void run(); };
+      struct Marked : Mark<65> {};
+      void character(Marked& v) { v.Mark<'A', 65>::run(); }
+      template<long N, auto M = N> struct Offset { void run(); };
+      struct Negative : Offset<-7> {};
+      void longValue(Negative& v) { v.Offset<-7, -7>::run(); }
+
+      template<unsigned N = 1, auto M = N> struct Preset { void run(); };
+      template<> struct Preset<1, 1u> {};
+      void allDefault(Preset<>& v) { v.run(); }
+      void partlyDefault(Preset<1>& v) { v.run(); }
+      struct Empty : Preset<> {};
+      void inheritedDefault(Empty& v) { v.Preset<1, 1u>::run(); }
+      template<unsigned A, auto B = A> using Select = Preset<A,B>;
+      void defaultAlias(Select<1>& v) { v.run(); }
+
+      template<auto N> struct Number { void run(); };
+      struct High : Number<2147483648> {};
+      void unsignedHigh(High& v) { v.Number<0x80000000>::run(); }
+      void unsignedValue(High& v) { v.Number<2147483648u>::run(); }
+      void wrongValue(High& v) { v.Number<2147483649L>::run(); }
+      struct Small : Number<2147483647> {};
+      void smallType(Small& v) { v.Number<2147483647L>::run(); }
+      struct Hex : Number<0x80000000> {};
+      void decimal(Hex& v) { v.Number<2147483648L>::run(); }
+      struct Big : Number<4294967296u> {};
+      void wideSigned(Big& v) { v.Number<4294967296>::run(); }
+
+      struct Widget { void run() &; };
+      template<class T> using Ref = T&;
+      template<class T> using Rvalue = T&&;
+      template<class T> using Ptr = T*;
+      template<class T> using CRef = const T&;
+      template<class T> using CPtr = const T*;
+      void dot(Ptr<Widget> v) { v.run(); }
+      void arrow(Ref<Widget> v) { v->run(); }
+      void constTarget(Ptr<const Widget> v) { v->run(); }
+      void constRef(Ref<const Widget> v) { v.run(); }
+      void constant(CPtr<Widget> v) { v->run(); }
+      void reference(CRef<Widget> v) { v.run(); }
+      void pointerToPointer(Ptr<Widget*> v) { v->run(); }
+      void doublePointer(Ptr<Widget>* v) { v->run(); }
+      void array(Ref<Widget[2]> v) { v.run(); }
+      struct OnlyRvalue { void run() &&; };
+      void named(Rvalue<OnlyRvalue> v) { v.run(); }
+      void pointee(Ptr<OnlyRvalue> v) { v->run(); }
+      using FixedPtr = Ptr<Widget>;
+      using FixedRef = Ref<Widget>;
+      void fixedDot(FixedPtr v) { v.run(); }
+      void fixedArrow(FixedRef v) { v->run(); }
+
+      struct Holder { Ptr<Widget> ptr; Ref<Widget> obj; CPtr<Widget> readonly; Ref<const Widget> constant; };
+      void dotField(Holder& v) { v.ptr.run(); }
+      void arrowField(Holder& v) { v.obj->run(); }
+      void constField(Holder& v) { v.readonly->run(); }
+      void constRefField(Holder& v) { v.constant.run(); }
+
+      // [temp.local] Distinguish templates in different enclosing specializations.
+      template<class T> struct Outer {
+        template<class U> struct Base { void run(); };
+      };
+      struct Leaf : Outer<int>::Base<float> {};
+      void wrongInner(Leaf& v) { v.Base<int>::run(); }
+      void wrongOuter(Leaf& v) { v.Outer<char>::Base<float>::run(); }
+      void wrongBoth(Leaf& v) { v.Outer<char>::Base<double>::run(); }
+      struct Pair : Outer<int>::Base<float>, Outer<char>::Base<float> {};
+      void otherEnclosing(Pair& v) { v.Outer<long>::Base<float>::run(); }
+      void otherInner(Pair& v) { v.Outer<int>::Base<char>::run(); }
+      void ambiguous(Pair& v) { v.Base<float>::run(); }
+      struct Mixed : Outer<int>::Base<float>, Outer<char>::Base<double> {};
+      void otherPair(Mixed& v) { v.Outer<int>::Base<double>::run(); }
+      void mixed(Mixed& v) { v.Base<float>::run(); }
+
+      namespace ns {
+      struct X {};
+      template<class T> struct Outside {
+        template<class U> struct B { void run(); };
+      };
+      }
+      struct X {};
+      struct Qualified : ns::Outside<ns::X>::B<int> {};
+      void wrongNamespace(Qualified& v) { v.ns::Outside<X>::B<int>::run(); }
+      void wrongQualified(Qualified& v) { v.ns::Outside<int>::B<int>::run(); }
+      struct Right : ns::Outside<X>::B<int> {};
+      namespace ns {
+      void shadow(Right& v) { v.Outside<X>::B<int>::run(); }
+      }
+      template<char C> struct Literal { template<class T> struct Digit { void run(); }; };
+      struct Punctuation : Literal<'<'>::Digit<int> {};
+      void quote(Punctuation& v) { v.Literal<'>'>::Digit<int>::run(); }
+
+      // [dcl.type.elab] The outer F is outside the friend lookup boundary.
+      namespace A {
+      struct F;
+      namespace B {
+      class Host { friend class F; void run(); };
+      }
+      struct F {
+        void denied(B::Host& h) { h.run(); }
+      };
+      }
+    `,
+  });
+
   const impl = 'Method:main.cpp:Impl.run#0';
   const api = 'Method:main.cpp:api.Impl.run#0';
   const header = 'Method:api.h:api.Impl.run#0';
@@ -1599,6 +1718,53 @@ describe('C++ type-alias qualified calls', () => {
     ['wrapped', valueErrors, []],
     ['noSuffix', valueErrors, []],
     ['longHex', valueErrors, []],
+    ['defaultSigned', conversionErrors, []],
+    ['defaultDifferent', conversionErrors, []],
+    ['explicitSigned', conversionErrors, []],
+    ['defaultChain', conversionErrors, []],
+    ['boolean', conversionErrors, []],
+    ['character', conversionErrors, []],
+    ['longValue', conversionErrors, []],
+    ['allDefault', conversionErrors, []],
+    ['partlyDefault', conversionErrors, []],
+    ['inheritedDefault', conversionErrors, []],
+    ['defaultAlias', conversionErrors, []],
+    ['unsignedHigh', conversionErrors, []],
+    ['unsignedValue', conversionErrors, []],
+    ['wrongValue', conversionErrors, []],
+    ['smallType', conversionErrors, []],
+    ['decimal', conversionErrors, []],
+    ['wideSigned', conversionErrors, []],
+    ['dot', conversionErrors, []],
+    ['arrow', conversionErrors, []],
+    ['constTarget', conversionErrors, []],
+    ['constRef', conversionErrors, []],
+    ['constant', conversionErrors, []],
+    ['reference', conversionErrors, []],
+    ['pointerToPointer', conversionErrors, []],
+    ['doublePointer', conversionErrors, []],
+    ['array', conversionErrors, []],
+    ['named', conversionErrors, []],
+    ['pointee', conversionErrors, []],
+    ['fixedDot', conversionErrors, []],
+    ['fixedArrow', conversionErrors, []],
+    ['dotField', conversionErrors, []],
+    ['arrowField', conversionErrors, []],
+    ['constField', conversionErrors, []],
+    ['constRefField', conversionErrors, []],
+    ['wrongInner', conversionErrors, []],
+    ['wrongOuter', conversionErrors, []],
+    ['wrongBoth', conversionErrors, []],
+    ['otherEnclosing', conversionErrors, []],
+    ['otherInner', conversionErrors, []],
+    ['ambiguous', conversionErrors, []],
+    ['otherPair', conversionErrors, []],
+    ['mixed', conversionErrors, []],
+    ['wrongNamespace', conversionErrors, []],
+    ['wrongQualified', conversionErrors, []],
+    ['shadow', conversionErrors, []],
+    ['quote', conversionErrors, []],
+    ['denied', conversionErrors, []],
     ['inspectBase', accessErrors, []],
     ['inspect', accessErrors, []],
     ['base', accessErrors, []],

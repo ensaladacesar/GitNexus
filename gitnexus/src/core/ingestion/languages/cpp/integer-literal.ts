@@ -65,6 +65,9 @@ function implicitUnsignedInt(digits: string, value: bigint) {
 function literalSuffix(literal: { digits: string; suffix: string }, value: bigint) {
   const suffix = literal.suffix.toLowerCase().replace(/^(l{1,2}|z)u$/, 'u$1');
   if (!suffix && implicitUnsignedInt(literal.digits, value)) return 'u';
+  // Past int (and unsigned int for non-decimal forms), unsuffixed and
+  // L have the same candidate sequence on LP64 and LLP64.
+  if (!suffix && value > 0x7fffffffn && value <= INT64_MAX) return 'l';
   if (value <= UINT32_MAX || value > UINT64_MAX) return suffix;
   if (suffix === 'u' || suffix === 'ul') return WIDE_UNSIGNED;
   // [lex.icon] A non-decimal literal can select an unsigned type even
@@ -78,7 +81,10 @@ function literalSuffix(literal: { digits: string; suffix: string }, value: bigin
 // if the type or the result of unary minus depends on that choice.
 function mayWrapBeforeConversion(digits: string, suffix: string, value: bigint) {
   if (!digits.startsWith('0')) return false;
-  if (suffix === 'l' || suffix === 'z') return value > 0x7fffffffn;
+  // At 2^32 and above even a 32-bit unsigned long cannot hold the
+  // operand, so both models select a signed 64-bit type up to INT64_MAX.
+  if (suffix === 'l') return value > 0x7fffffffn && value <= UINT32_MAX;
+  if (suffix === 'z') return value > 0x7fffffffn;
   return value > INT64_MAX;
 }
 

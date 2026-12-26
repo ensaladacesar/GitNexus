@@ -94,6 +94,18 @@
     "edges": 52
   },
   {
+    "project": "cpp-template-conversions",
+    "families": ["read"],
+    "sites": 76,
+    "edges": 76
+  },
+  {
+    "project": "cpp-default-specialization",
+    "families": ["read"],
+    "sites": 4,
+    "edges": 4
+  },
+  {
     "project": "cpp-template-selection",
     "families": ["read"],
     "sites": 29,
