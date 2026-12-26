@@ -1150,6 +1150,66 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const bindingErrors = useFixture('cpp-template-binding-errors', {
+    'main.cpp': `
+      struct T { static void run(); };
+      struct Item { static void run(); };
+      template<class T> using Select = T;
+      template<class T, int N> using Mixed = T;
+      void builtin() { Select<int>::run(); }
+      void missing() { Select<>::run(); }
+      void extra() { Select<Item, T>::run(); }
+      void value() { Select<1>::run(); }
+      void pointer() { Select<Item*>::run(); }
+      void wrongKind() { Mixed<Item, T>::run(); }
+      void missingNumber() { Mixed<Item>::run(); }
+      template<class T> struct Box { static void run(); };
+      template<> struct Box<int> {};
+      template<> struct Box<char>;
+      template<class T> class Box<T*> { static void run(); };
+      template<class T> using View = Box<T>;
+      template<class T> using Ref = Box<T*>;
+      using Closed = View<int>;
+      void removed() { View<int>::run(); }
+      void chained() { Closed::run(); }
+      void incomplete() { View<char>::run(); }
+      void restricted() { View<float*>::run(); }
+      void nested() { Ref<float>::run(); }
+      void removedOnInstance(View<int>& v) { v.run(); }
+      void wrongTemplateKind() { View<1>::run(); }
+      template<class T> struct Base { void run(); };
+      template<int N> struct Inner {};
+      template<int N = sizeof(int)> using Sized = Inner<N>;
+      struct Derived : Base<Sized<>> {};
+      void wrongSize(Derived& v) { v.Base<Inner<sizeof(char)>>::run(); }
+      template<auto N> struct Tag { void run(); };
+      struct Unsigned : Tag<-0xffffffffu> {};
+      void signedOne(Unsigned& v) { v.Tag<1>::run(); }
+      void wideOne(Unsigned& v) { v.Tag<1ull>::run(); }
+      struct D : Box<float> {};
+      void wrongQualifier(D& v) { v.View<double>::run(); }
+      typedef Item (*Factory)();
+      void notResult() { Factory::run(); }
+      typedef Item (*Array)[2];
+      void notElement() { Array::run(); }
+      template<class X> using PtrBase = Base<X*>;
+      using Address = PtrBase<int>;
+      struct Plain : Base<int> {};
+      void transformedQualifier(Plain& v) { v.Address::run(); }
+      template<auto N> using AutoTag = Tag<N>;
+      void wrongDeducedType(Unsigned& v) { v.AutoTag<1>::run(); }
+      template<class X> struct Carrier : Base<X> {};
+      template<class T> using Transform = Carrier<T*>;
+      using Fixed = Transform<int>;
+      template<class T> using Rebind = Transform<T>;
+      template<class A, class B> using FromSecond = Carrier<B>;
+      void adjustedReceiver(Transform<int>& v) { v.Base<int>::run(); }
+      void fixedReceiver(Fixed& v) { v.Base<int>::run(); }
+      void chainedReceiver(Rebind<int>& v) { v.Base<int>::run(); }
+      void secondReceiver(FromSecond<int, long>& v) { v.Base<int>::run(); }
+    `,
+  });
+
   const impl = 'Method:main.cpp:Impl.run#0';
   const api = 'Method:main.cpp:api.Impl.run#0';
   const header = 'Method:api.h:api.Impl.run#0';
@@ -1383,6 +1443,32 @@ describe('C++ type-alias qualified calls', () => {
     ['otherSign', accessErrors, []],
     ['noPrimary', accessErrors, []],
     ['privatePartial', accessErrors, []],
+    ['builtin', bindingErrors, []],
+    ['missing', bindingErrors, []],
+    ['extra', bindingErrors, []],
+    ['value', bindingErrors, []],
+    ['pointer', bindingErrors, []],
+    ['wrongKind', bindingErrors, []],
+    ['missingNumber', bindingErrors, []],
+    ['removed', bindingErrors, []],
+    ['chained', bindingErrors, []],
+    ['incomplete', bindingErrors, []],
+    ['restricted', bindingErrors, []],
+    ['nested', bindingErrors, []],
+    ['removedOnInstance', bindingErrors, []],
+    ['wrongTemplateKind', bindingErrors, []],
+    ['wrongSize', bindingErrors, []],
+    ['signedOne', bindingErrors, []],
+    ['wideOne', bindingErrors, []],
+    ['wrongQualifier', bindingErrors, []],
+    ['notResult', bindingErrors, []],
+    ['notElement', bindingErrors, []],
+    ['transformedQualifier', bindingErrors, []],
+    ['wrongDeducedType', bindingErrors, []],
+    ['adjustedReceiver', bindingErrors, []],
+    ['fixedReceiver', bindingErrors, []],
+    ['chainedReceiver', bindingErrors, []],
+    ['secondReceiver', bindingErrors, []],
     ['inspectBase', accessErrors, []],
     ['inspect', accessErrors, []],
     ['base', accessErrors, []],
@@ -1462,7 +1548,7 @@ describe('C++ type-alias qualified calls', () => {
     ['late', incomplete, ['Method:main.cpp:Future.run#0']],
     ['left', incomplete, ['Method:Left.hpp:Future.run#0']],
     ['right', incomplete, ['Method:Right.hpp:Future.run#0']],
-    ['dependent', incomplete, []],
+    ['dependent', incomplete, ['Method:main.cpp:Future.run#0']],
     ['badArity', incomplete, []],
     ['missingValue', incomplete, []],
     ['extraValue', incomplete, []],
@@ -1470,8 +1556,8 @@ describe('C++ type-alias qualified calls', () => {
     ['badChain', incomplete, []],
     ['missingChain', incomplete, []],
     ['noArguments', incomplete, []],
-    ['dependentChain', incomplete, []],
-    ['mixedDependent', incomplete, []],
+    ['dependentChain', incomplete, ['Method:main.cpp:Future.run#0']],
+    ['mixedDependent', incomplete, ['Method:main.cpp:Future.run#0']],
     ['constrained', incomplete, []],
   ] as const)('publishes only the visible run declarations for %s', (caller, run, expected) => {
     const result = run();

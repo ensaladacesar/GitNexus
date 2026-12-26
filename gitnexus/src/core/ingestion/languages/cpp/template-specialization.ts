@@ -18,11 +18,14 @@ import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { bindsTypeParameter } from '../../scope-resolution/scope/walkers.js';
 import {
+  boundIntegerId,
   canonicalArrayExtent,
   characterId,
   integerId,
   splitIntegerArgument,
+  type CppParameterKind,
 } from './integer-literal.js';
+import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 
 export type CvFlag = 'const' | 'volatile';
 
@@ -122,6 +125,14 @@ export function parseCppTypeTerm(
 ): CppTypeTerm | null {
   const trimmed = raw.trim();
   if (trimmed.length === 0) return null;
+  // Keep a nested sizeof(type) comparable with a written default without
+  // guessing a target ABI or evaluating a scope-dependent expression.
+  if (knownParamNames === 'source' && trimmed.startsWith('sizeof')) {
+    const type = /^sizeof\s*\(([^()]*)\)$/.exec(trimmed)?.[1].trim();
+    if (type && CPP_FUNDAMENTAL_POINTEE.test(type)) {
+      return { kind: 'named', name: `sizeof(${type})`, qualifier: '', cv: EMPTY_CV };
+    }
+  }
   if (
     trimmed.includes('...') ||
     /\b(?:typename|decltype)\b/.test(trimmed) ||
@@ -859,13 +870,16 @@ export function specializationPatterns(
   return patterns;
 }
 
-type ParameterKinds = readonly ('type' | 'value' | 'auto')[] | undefined;
+type ParameterKinds = readonly CppParameterKind[] | undefined;
 
 // Only a declared value parameter converts its arguments before comparison.
 // Without a primary declaration, keep the literal type as for template<auto>.
 function specializationArguments(args: readonly string[], kinds: ParameterKinds) {
-  if (!kinds?.includes('value')) return args;
-  return args.map((raw, i) => (kinds[i] === 'value' ? integerId(raw.trim(), false) : raw));
+  if (!kinds?.some((kind) => kind !== 'type' && kind !== 'auto')) return args;
+  return args.map((raw, i) => {
+    const kind = kinds[i];
+    return kind && kind !== 'type' && kind !== 'auto' ? boundIntegerId(raw.trim(), kind) : raw;
+  });
 }
 
 type SpecializationPatterns = (

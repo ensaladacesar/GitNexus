@@ -476,13 +476,14 @@ describe('emitCppScopeCaptures — typedef/alias declarations', () => {
     }
   });
 
-  it('keeps each declarator layer in order and leaves complex declarators alone', () => {
+  it('keeps each declarator layer in order, including function and array pointers', () => {
     const source = `
       struct Item {};
       typedef const Item **P, *&R, *const& Stable, *volatile *const Q, ***Triple, *&&Move;
       typedef Item * const * volatile * const & Deep;
       typedef Item (*Factory)();
       typedef Item (*Array)[3];
+      typedef Item (*const Create)(int), (&Make)(long);
     `;
     const file = extractParsedFile(cppProvider, source, 'layers.cpp');
     const aliases = file?.localDefs.filter((def) => def.type === 'Typedef');
@@ -494,6 +495,10 @@ describe('emitCppScopeCaptures — typedef/alias declarations', () => {
       ['Triple', 'const Item***'],
       ['Move', 'const Item*&&'],
       ['Deep', 'Item* const* volatile* const&'],
+      ['Factory', 'Item (*)()'],
+      ['Array', 'Item (*)[3]'],
+      ['Create', 'Item (*const)(int)'],
+      ['Make', 'Item (&)(long)'],
     ]);
   });
 

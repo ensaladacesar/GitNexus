@@ -1089,18 +1089,40 @@ function temporaryReceiverName(receiver: SyntaxNode): SyntaxNode | undefined {
   return undefined;
 }
 
-/** Follow only built-in pointer and reference layers. Function and array
- * declarators need their own type model. The grammar nests the operators
- * in spelling order, from the base type towards the declared name. */
+/** Follow only the declarator, never a parameter or array bound. For a
+ * function or array, keep the abstract declarator intact. Its alias must
+ * not resolve as a pointer to the return type or to a single element. */
 export function cppTypedefName(declarator: SyntaxNode, layers?: string[]): SyntaxNode | null {
   let node: SyntaxNode | null = declarator;
+  let complex = false;
   while (node && node.type !== 'type_identifier') {
-    if (node.type !== 'pointer_declarator' && node.type !== 'reference_declarator') return null;
-    layers?.push(typedefSuffix(node));
+    switch (node.type) {
+      case 'function_declarator':
+      case 'array_declarator':
+        complex = true;
+        break;
+      case 'pointer_declarator':
+      case 'reference_declarator':
+        layers?.push(typedefSuffix(node));
+        break;
+      case 'parenthesized_declarator':
+        break;
+      default:
+        return null;
+    }
     node =
-      node.type === 'reference_declarator'
-        ? node.lastNamedChild
+      node.type === 'parenthesized_declarator' || node.type === 'reference_declarator'
+        ? (node.namedChildren.find((child) => child.type !== 'comment') ?? null)
         : node.childForFieldName('declarator');
+  }
+  if (complex && node && layers) {
+    const text = declarator.text;
+    const prefix = text.slice(0, node.startIndex - declarator.startIndex).trimEnd();
+    layers.splice(
+      0,
+      layers.length,
+      ' ' + prefix + text.slice(node.endIndex - declarator.startIndex),
+    );
   }
   return node;
 }

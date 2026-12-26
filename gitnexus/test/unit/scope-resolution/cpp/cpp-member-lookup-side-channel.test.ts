@@ -7,7 +7,12 @@ import {
   type CppMemberLookupSideChannel,
 } from '../../../../src/core/ingestion/languages/cpp/member-lookup.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
-import { clearCppDependentBases } from '../../../../src/core/ingestion/languages/cpp/two-phase-lookup.js';
+import { cppScopeResolver } from '../../../../src/core/ingestion/languages/cpp/scope-resolver.js';
+import {
+  clearCppDependentBases,
+  cppUnresolvedQualifiedBase,
+  populateCppDependentBases,
+} from '../../../../src/core/ingestion/languages/cpp/two-phase-lookup.js';
 import { populateCppIncludedUsingClaims } from '../../../../src/core/ingestion/languages/cpp/using-bindings.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import {
@@ -75,6 +80,47 @@ describe('C++ member-lookup capture side-channel', () => {
       clearCppDependentBases();
     }
   });
+
+  it.each([false, true])(
+    'binds a dependent base name only to its primary (replay %s)',
+    (replay) => {
+      const file = 'dependent-specializations.cpp';
+      const source = `
+      namespace api {
+        template<class T> struct Base {};
+        template<> struct Base<int> {};
+        template<class T> struct Base<T*> {};
+      }
+      template<class T> struct Derived : api::Base<T> {};
+      template<class T> struct Derived<T*> : api::Base<T*> {};
+    `;
+      clearCppDependentBases();
+      try {
+        const parsed = extractParsedFile(cppProvider, source, file);
+        if (!parsed) throw new Error('missing specialized-base fixture');
+        cppScopeResolver.populateOwners(parsed);
+        if (replay) {
+          const data = structuredClone(collectCppCaptureSideChannel(file));
+          clearCppDependentBases();
+          applyCppCaptureSideChannel({ ...parsed, captureSideChannel: data });
+        }
+        populateCppDependentBases([parsed]);
+        const defs = parsed.localDefs.filter((def) => def.ownerId !== def.nodeId);
+        const bases = defs.filter((def) => def.qualifiedName === 'Base');
+        const derived = defs.filter((def) => def.qualifiedName === 'Derived');
+        expect(bases).toHaveLength(3);
+        expect(derived).toHaveLength(2);
+        for (const owner of derived) {
+          const unresolved = bases.map((base) =>
+            cppUnresolvedQualifiedBase(owner, 'Base', base.nodeId),
+          );
+          expect(unresolved).toEqual([false, true, true]);
+        }
+      } finally {
+        clearCppDependentBases();
+      }
+    },
+  );
 
   it('replays class friendships even when no other facts are present', () => {
     const file = 'friends.cpp';
@@ -182,6 +228,12 @@ describe('C++ member-lookup capture side-channel', () => {
       'struct Primary<T*, 2> {};',
       'template<>',
       'struct api::Box<double> {};',
+      'template<class T>',
+      'using View = Primary<T*>;',
+      'template<unsigned int N>',
+      'using Number = Primary<int, N>;',
+      'template<class T>',
+      'using Same = Primary<int>;',
     ].join('\n');
     const parsed = extractParsedFile(cppProvider, source, file);
     if (!parsed) throw new Error('Missing C++ captures');
@@ -248,6 +300,11 @@ describe('C++ member-lookup capture side-channel', () => {
       });
     }
     expect(cppTypeNameAt(file, at(28))).toMatchObject({ name: 'api.Box', specialization: true });
+    expect(cppTypeNameAt(file, at(30))?.parameterKinds).toEqual(['type']);
+    expect(cppTypeNameAt(file, at(30))?.templateArity).toBeUndefined();
+    expect(cppTypeNameAt(file, at(32))?.parameterKinds).toEqual(['unsigned']);
+    expect(cppTypeNameAt(file, at(32))?.templateArity).toBeUndefined();
+    expect(cppTypeNameAt(file, at(34))?.templateArity).toBe(1);
     extractParsedFile(cppProvider, 'struct Changed;', file);
     expect(cppTypeNameAt(file, at(1))?.name).toBe('Changed');
     expect(cppTypeNameAt(file, at(2))).toBeUndefined();

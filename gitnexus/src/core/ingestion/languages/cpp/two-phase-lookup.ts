@@ -215,11 +215,17 @@ function dependentClassEntry(def: SymbolDefinition, parent: ScopeId | null) {
   const ns = def.namespacePrefix ?? '';
   const nsPrefix = ns && enclosing ? ns + '.' + enclosing : ns || enclosing;
   const lookupScope = enclosing && ns && parent ? parent : undefined;
-  return { nodeId: def.nodeId, nsPrefix, simple, lookupScope };
+  return {
+    nodeId: def.nodeId,
+    nsPrefix,
+    simple,
+    lookupScope,
+    specialized: !!def.templateArguments,
+  };
 }
 
 function classEntriesById(parsedFiles: readonly ParsedFile[]) {
-  const entryByNodeId = new Map<string, ClassEntry & { simple: string }>();
+  const entryByNodeId = new Map<string, NonNullable<ReturnType<typeof dependentClassEntry>>>();
   for (const parsed of parsedFiles) {
     for (const scope of parsed.scopes) {
       if (scope.kind !== 'Class') continue;
@@ -236,6 +242,9 @@ function indexDependentClasses(parsedFiles: readonly ParsedFile[]) {
   const classesBySimpleName = new Map<string, ClassGroup>();
   const entryByNodeId = classEntriesById(parsedFiles);
   for (const entry of entryByNodeId.values()) {
+    // A specialization can have its own dependent bases. Keep it as an
+    // owner, but only the primary participates in lookup of the template name.
+    if (entry.specialized) continue;
     const other = classesBySimpleName.get(entry.simple);
     if (!other) {
       classesBySimpleName.set(entry.simple, entry);

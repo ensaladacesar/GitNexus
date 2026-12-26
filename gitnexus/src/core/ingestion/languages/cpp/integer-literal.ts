@@ -85,9 +85,21 @@ export function integerId(
   ) {
     return (negative ? '-0x' : '0x') + value.toString(16) + suffix;
   }
-  // Unary minus wraps at the width of the unsigned operand. Preserve
-  // that width instead of assuming a particular data model.
-  return (negative ? '-' : '') + value + (deduced || (negative && unsigned) ? suffix : '');
+  if (negative && unsigned) return negateUnsigned(value, suffix, deduced);
+  return (negative ? '-' : '') + value + (deduced ? suffix : '');
+}
+
+// [expr.unary.op] Negation happens before conversion to the parameter
+// type. LP64 and LLP64 agree on unsigned int and unsigned long long.
+function negateUnsigned(value: bigint, suffix: string, deduced: boolean) {
+  if (suffix === 'u' && value <= 0xffffffffn) {
+    return BigInt.asUintN(32, -value).toString() + (deduced ? suffix : '');
+  }
+  if (suffix === 'ull' && value <= 0xff_ff_ff_ff_ff_ff_ff_ffn) {
+    return BigInt.asUintN(64, -value).toString() + (deduced ? suffix : '');
+  }
+  // Preserve the suffix when the operand's width is target-dependent.
+  return '-' + value + suffix;
 }
 
 function nonIntegerId(text: string, deduced: boolean) {
@@ -96,11 +108,64 @@ function nonIntegerId(text: string, deduced: boolean) {
   return characterId(text, deduced) ?? text;
 }
 
+// A value forwarded to template<auto> has the parameter's declared type,
+// even when the caller wrote a literal of a different type.
+const PARAMETER_SUFFIXES = {
+  unsigned: 'u',
+  long: 'l',
+  'unsigned long': 'ul',
+  'long long': 'll',
+  'unsigned long long': 'ull',
+};
+export type CppParameterKind =
+  | 'type'
+  | 'value'
+  | 'auto'
+  | 'bool'
+  | 'char'
+  | keyof typeof PARAMETER_SUFFIXES;
+
+export function isCppParameterKind(kind: unknown): kind is CppParameterKind {
+  return (
+    typeof kind === 'string' &&
+    (kind === 'type' ||
+      kind === 'value' ||
+      kind === 'auto' ||
+      kind === 'bool' ||
+      kind === 'char' ||
+      Object.hasOwn(PARAMETER_SUFFIXES, kind))
+  );
+}
+
+export function valueParameterKind(text: string | undefined): CppParameterKind {
+  if (!text || text === 'int') return 'value';
+  if (text === 'auto' || text === 'bool' || text === 'char') return text;
+  const words = text.split(/\s+/);
+  if (!words.every((word) => ['signed', 'unsigned', 'long', 'int'].includes(word))) return 'value';
+  const unsigned = words.includes('unsigned');
+  const width = words.filter((word) => word === 'long').length;
+  if (width === 2) return unsigned ? 'unsigned long long' : 'long long';
+  if (width === 1) return unsigned ? 'unsigned long' : 'long';
+  return unsigned ? 'unsigned' : 'value';
+}
+
+export function boundIntegerId(text: string, kind: CppParameterKind | undefined) {
+  const id = integerId(text, kind === 'auto');
+  if (!kind || kind === 'auto' || kind === 'value' || kind === 'type' || !/^-?\d+$/.test(id))
+    return id;
+  if (kind === 'bool') return id === '0' ? 'false' : 'true';
+  if (kind === 'char') {
+    const code = Number(id);
+    return code >= 0 && code <= 127 ? String.raw`'\x${code.toString(16)}'` : id;
+  }
+  return id + PARAMETER_SUFFIXES[kind];
+}
+
 /** Equivalent literal extents denote one array type in declarations and calls. */
 export function canonicalArrayExtent(text: string): string {
   if (text === 'true') return '1';
   if (text.startsWith("'")) return characterId(text, false) ?? text;
-  if (text.startsWith('-')) return text;
+  if (text.startsWith('-')) return integerId(text, false);
   const literal = splitIntegerArgument(text);
   return (literal && integerLiteralValue(literal.digits)?.toString()) ?? text;
 }

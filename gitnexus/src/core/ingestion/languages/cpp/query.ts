@@ -303,6 +303,8 @@ const CPP_SCOPE_QUERY = `
     (type_identifier) @declaration.name
     (pointer_declarator) @declaration.name
     (reference_declarator) @declaration.name
+    (function_declarator) @declaration.name
+    (array_declarator) @declaration.name
   ]) @declaration.typedef
 
 (namespace_alias_definition

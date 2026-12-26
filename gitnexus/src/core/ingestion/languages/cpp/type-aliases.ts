@@ -39,6 +39,13 @@ import {
 import { cppHeaderVisibleBefore, cppIncludeClosure } from './include-closure.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+import type { CppParameterKind } from './integer-literal.js';
+import {
+  specializedBase,
+  templateArgumentKeys,
+  type ArgumentShapes,
+  type BoundTemplate,
+} from './base-template-arguments.js';
 import { parseCppTypeTerm } from './template-specialization.js';
 import {
   bindCppClassFriends,
@@ -50,6 +57,7 @@ import {
   cppClassGrantsFriendship,
   cppInheritedTypeDeclarations,
   cppMatchesClassTemplate,
+  cppTemplateParameterKind,
   cppTypeNameAt,
 } from './member-lookup.js';
 import {
@@ -92,7 +100,7 @@ interface ForwardTag {
 interface AliasArity {
   readonly required: number;
   readonly total: number;
-  readonly kinds: readonly ('type' | 'value' | 'auto')[];
+  readonly kinds: readonly CppParameterKind[];
   /** Only cache spellings whose argument kinds are independent of lookup. */
   lastValid?: string;
 }
@@ -1059,6 +1067,29 @@ function classAliasTarget(
   return target;
 }
 
+function aliasToAliasTarget(
+  def: SymbolDefinition,
+  target: SymbolDefinition,
+  spelling: string,
+  angle: number,
+  scope: Scope,
+  use: Use,
+) {
+  const { index } = use;
+  const arity = index.templateArities.get(target.nodeId);
+  if (arity || !target.typeParameters?.length) {
+    return matchesAliasArguments(spelling, angle, arity, scope, use) ? target : null;
+  }
+  if (angle < 0) return null;
+  // This declaration fixes an application, e.g. using A = Select<X>.
+  // Cache its primary, never the specialization visible at the first call.
+  const instance = instantiateAlias(def, undefined, scope, use);
+  if (!instance) return null;
+  if (instance.applied) index.templateAliases.set(def.nodeId, def);
+  if (instance.cv !== 'none') index.qualifiers.set(def.nodeId, instance.cv);
+  return instance.target;
+}
+
 /** Resolve one link at its declaration, even if the use is in another file. */
 function declaredAliasTarget(def: SymbolDefinition, index: AliasIndex): Lookup | ForwardTag {
   const id = index.declaredIn.get(def.nodeId);
@@ -1079,8 +1110,7 @@ function declaredAliasTarget(def: SymbolDefinition, index: AliasIndex): Lookup |
   const target = lookupType(base, scope, use);
   if (target && !('tag' in target)) {
     if (!isAlias(target)) return classAliasTarget(def, target, spelling, angle, scope, use);
-    const arity = index.templateArities.get(target.nodeId);
-    return matchesAliasArguments(spelling, angle, arity, scope, use) ? target : null;
+    return aliasToAliasTarget(def, target, spelling, angle, scope, use);
   }
   if (angle >= 0) return null;
   if (target !== undefined || spelling.includes('::') || !/^(?:struct|class|union)\s/.test(type))
@@ -1288,40 +1318,101 @@ function matchesAliasArguments(
   return true;
 }
 
-// Only exclude a visible specialization when a concrete argument
-// proves it cannot match. A forward declaration may have no arguments
-// in the index, and a dependent pattern may still match the alias.
-function disjointSpecialization(alias: SymbolDefinition, args?: readonly string[]): boolean {
-  if (!args || !alias.declaredType) return false;
-  const term = parseCppTypeTerm(alias.declaredType);
-  if (term?.kind !== 'app') return false;
-  return args.some((raw, i) => {
-    const actual = term.args[i];
-    if (actual?.kind !== 'named' || actual.qualifier || !CPP_FUNDAMENTAL_POINTEE.test(raw))
-      return false;
-    const pattern = parseCppTypeTerm(raw);
-    if (pattern?.kind !== 'named') return false;
-    const simple = (name: string) => !name.includes(' ') && CPP_FUNDAMENTAL_POINTEE.test(name);
-    return simple(actual.name) && simple(pattern.name) && actual.name !== pattern.name;
-  });
+// A dependent alias must be substituted at each application. Argument names
+// belong to the caller. Names in the type-id belong to the declaration.
+function instantiateAlias(
+  def: SymbolDefinition,
+  written: string | undefined,
+  scope: Scope,
+  use: Use,
+) {
+  if (!def.declaredType) return;
+  const { index } = use;
+  const site = { inScope: scope.id, atRange: use.point };
+  const shapes: ArgumentShapes = new Map();
+  const argumentsOf = templateArgumentKeys(
+    index.scopes,
+    (name, origin, role) => templateArgumentName(name, origin, site, index, role),
+    cppTemplateParameterKind,
+    shapes,
+  );
+  const actual = written ? argumentsOf(def, written) : undefined;
+  if (written && !actual) return;
+  const result = argumentsOf(undefined, '<' + def.declaredType + '>', def, actual);
+  const arg = result?.length === 1 && result[0];
+  if (!arg || arg.reference || arg.isValue) return;
+  const shape = shapes.get(arg.id);
+  const target = index.scopes.defs.get(shape?.name ?? arg.id);
+  if (!target || !isClassLike(target.type)) return;
+  if (shape?.args.length !== target.typeParameters?.length) return;
+  const applied = shape && { wanted: shape.args, shapes, argumentsOf };
+  return { target, cv: arg.cv, applied };
+}
+
+interface AliasTarget {
+  readonly target: SymbolDefinition;
+  readonly applied?: BoundTemplate;
+  readonly cv?: CppImplicitObject['cv'];
+  readonly template?: SymbolDefinition;
+  readonly indirection?: Indirection;
+}
+
+function aliasTargetAtUse(
+  def: SymbolDefinition,
+  spelling: string,
+  angle: number,
+  scope: Scope,
+  use: Use,
+  call: Use,
+): AliasTarget | undefined {
+  const { index } = use;
+  const arity = index.templateArities.get(def.nodeId);
+  if (!arity && def.typeParameters?.length) {
+    return angle < 0 ? undefined : instantiateAlias(def, spelling.slice(angle), scope, use);
+  }
+  if (!matchesAliasArguments(spelling, angle, arity, scope, use)) return;
+  const target = chaseAlias(def, call);
+  if (!target) return;
+  return {
+    target,
+    template: index.templateAliases.get(def.nodeId),
+    cv: index.qualifiers.get(def.nodeId),
+    indirection: index.indirections.get(def.nodeId),
+  };
+}
+
+// A specialization may be declared after the alias and before its use.
+// Select members with the same structural ordering as a qualified base.
+function aliasSpecialization(
+  binding: AliasTarget,
+  scope: Scope,
+  call: Use,
+  qualified: boolean,
+): AliasTarget | undefined {
+  const { target, template } = binding;
+  if (!template && !binding.applied) return binding;
+  const specs = qualified
+    ? undefined
+    : visibleSpecializations(target, call.file, call.point, call.index);
+  if (specs === null) return;
+  if (!qualified && !specs) return binding;
+  const applied =
+    binding.applied ?? (template && instantiateAlias(template, undefined, scope, call)?.applied);
+  if (!applied) return;
+  // For d.A::f the inheritance walk needs the primary and the substituted
+  // arguments. A = Pointer<int> can designate Box<int*>, not Box<int>.
+  if (!specs) return { ...binding, applied };
+  const selected = specializedBase(
+    target,
+    specs,
+    applied.wanted,
+    applied.argumentsOf,
+    applied.shapes,
+  );
+  return selected && { ...binding, target: selected };
 }
 
 function isAliasVisible(def: SymbolDefinition, target: SymbolDefinition, call: Use): boolean {
-  // A specialization can be declared after the alias but before its first use.
-  // Its members need not match the primary template's members.
-  const { index } = call;
-  const template = index.specializations.size && index.templateAliases.get(def.nodeId);
-  if (template) {
-    const scope = classScope(target.nodeId, index.scopes);
-    if (!scope || !target.qualifiedName) return false;
-    const name = classSpecializationKey(scope, aliasLeafName(target.qualifiedName), index);
-    if (
-      candidates(index.specializations.get(name), call).some(
-        ({ file, at, args }) => visible(file, at, call) && !disjointSpecialization(template, args),
-      )
-    )
-      return false;
-  }
   if (def.ownerId && def.ownerId === target.ownerId) return true;
   // A call inside a header can depend on a declaration supplied before
   // the include. Require the same evidence as at the alias declaration.
@@ -1352,24 +1443,14 @@ function resolveAlias(
   if (!def || 'tag' in def) return null;
   const alias = isAlias(def);
   if (!alias && (!includeClass || !isClassLike(def.type))) return;
-  // Explicit class qualifiers are checked against the object and its bases
-  // by cppQualifiedMemberOwner. An alias template still needs an arity check.
-  if (alias || !receiver) {
-    if (!matchesAliasArguments(spelling, angle, index.templateArities.get(def.nodeId), scope, use))
-      return null;
-  }
+  if (!alias && !receiver && angle >= 0) return null;
   const call = site?.atRange ? { file, point: site.atRange, index } : use;
-  const target = alias ? chaseAlias(def, call) : def;
-  if (!target || !isAliasVisible(def, target, call)) return null;
-  const indirection = index.indirections.get(def.nodeId);
-  return {
-    target,
-    template: index.templateAliases.get(def.nodeId),
-    cv: index.qualifiers.get(def.nodeId),
-    indirection,
-    file: call.file,
-    definition: def,
-  };
+  const binding = alias
+    ? aliasTargetAtUse(def, spelling, angle, scope, use, call)
+    : { target: def };
+  if (!binding || !isAliasVisible(def, binding.target, call)) return null;
+  const result = aliasSpecialization(binding, scope, call, !!receiver);
+  return result ? { ...result, file: call.file, definition: def } : null;
 }
 
 function enclosingFunction(site: Pick<ReferenceSite, 'inScope'>, scopes: ScopeResolutionIndexes) {
@@ -1533,10 +1614,11 @@ export function resolveCppAliasReceivers(
 function templateArgumentName(
   name: string,
   origin: SymbolDefinition | TypeRef | undefined,
-  site: ReferenceSite,
+  site: { readonly inScope: ScopeId; readonly atRange?: Position },
   index: AliasIndex,
   role?: 'receiver' | 'template',
 ) {
+  if (role === 'receiver' && !index.names.has(aliasLeafName(name))) return;
   const { scopes } = index;
   let id: ScopeId | null | undefined = site.inScope;
   let point: Position | undefined = site.atRange;
@@ -1553,17 +1635,18 @@ function templateArgumentName(
   if (!from) return;
   const unit = scopes.scopeTree.getScope(site.inScope)?.filePath ?? from.filePath;
   index = indexForTranslationUnit(index, unit);
-  const use = { file: from.filePath, point: point ?? from.range, index };
+  const declaring = origin && 'nodeId' in origin ? origin.nodeId : undefined;
+  const use = { file: from.filePath, point: point ?? from.range, index, declaring };
   const type = lookupType(name, from, use);
   if (!type || 'tag' in type) return;
   if (!isAlias(type)) return type.nodeId;
-  // Keep an alias template intact until its arguments can be substituted.
-  if (role === 'template') return type.typeParameters?.length ? type : undefined;
-  if (!role && type.typeParameters?.length) return;
   return aliasTemplateArgument(type, use, role);
 }
 
-function aliasTemplateArgument(type: SymbolDefinition, use: Use, role?: 'receiver') {
+function aliasTemplateArgument(type: SymbolDefinition, use: Use, role?: 'receiver' | 'template') {
+  // Keep a template intact until its arguments can be substituted.
+  if (type.typeParameters?.length) return role ? type : undefined;
+  if (role === 'template') return;
   const { index } = use;
   if (type.declaredType && CPP_FUNDAMENTAL_POINTEE.test(type.declaredType)) {
     const builtin = parseCppTypeTerm(type.declaredType);
@@ -1662,18 +1745,16 @@ export function cppQualifiedMemberOwner(
   )
     return;
   let specialization: BaseAccess | undefined;
-  if (alias.template || (angle >= 0 && !isAlias(alias.definition))) {
+  if (alias.applied || (angle >= 0 && !isAlias(alias.definition))) {
     const specs = visibleSpecializations(target, alias.file, site.atRange, index);
     if (specs === null) return;
     const matched = cppMatchesClassTemplate(
       owner,
-      target,
-      alias.template ?? path,
+      { target, qualifier: path, candidates: specs, applied: alias.applied },
       site,
       scopes,
       (argument, origin, role) => templateArgumentName(argument, origin, site, index, role),
       access ?? cppAccessCaller(site.inScope, scopes),
-      specs,
     );
     if (!matched) return;
     specialization = matched;

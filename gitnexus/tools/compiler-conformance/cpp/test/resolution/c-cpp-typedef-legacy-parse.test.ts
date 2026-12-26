@@ -15,7 +15,7 @@ describe('C/C++ legacy parse typedef captures', () => {
        typedef enum Color { Red } *ColorPtr, Shade, &ColorRef;
        typedef enum { Blue } *HuePtr, Hue, Tint, &HueRef;
        typedef A **Double, *const& Stable, *List;
-       typedef A (*Factory)();
+       typedef A (*Factory)(), (*Array)[3];
        typedef struct Tagged { int x; } Tagged, Different;`,
     );
     const types = nodes
@@ -24,6 +24,7 @@ describe('C/C++ legacy parse typedef captures', () => {
       .sort();
     expect(types).toEqual([
       ['A', 'Struct'],
+      ['Array', 'Typedef'],
       ['B', 'Typedef'],
       ['Color', 'Enum'],
       ['ColorPtr', 'Typedef'],
@@ -31,6 +32,7 @@ describe('C/C++ legacy parse typedef captures', () => {
       ['Copy', 'Typedef'],
       ['Different', 'Typedef'],
       ['Double', 'Typedef'],
+      ['Factory', 'Typedef'],
       ['Hue', 'Enum'],
       ['HuePtr', 'Typedef'],
       ['HueRef', 'Typedef'],

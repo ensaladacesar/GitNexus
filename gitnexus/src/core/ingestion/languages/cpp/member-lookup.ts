@@ -28,9 +28,15 @@ import {
   templateArgumentKeys,
   type ArgumentList,
   type ArgumentShapes,
+  type BoundTemplate,
   type ResolveArgument,
 } from './base-template-arguments.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
+import {
+  isCppParameterKind,
+  valueParameterKind,
+  type CppParameterKind,
+} from './integer-literal.js';
 import { extractCppVisibility } from './member-visibility.js';
 import { cppUnresolvedQualifiedBase } from './two-phase-lookup.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
@@ -100,7 +106,7 @@ interface CapturedTypeName {
   readonly name: string;
   readonly specialization?: true;
   readonly templateArity?: number;
-  readonly parameterKinds?: readonly ('type' | 'value' | 'auto')[];
+  readonly parameterKinds?: readonly CppParameterKind[];
   /** Only present when trailing defaults permit a shorter argument list. */
   readonly requiredTemplateArity?: number;
 }
@@ -380,10 +386,7 @@ function normalizeTemplateSpacing(text: string): string {
 
 // Keep the written argument list, including <>. A base graph ID alone
 // cannot distinguish Base<int> from Base<float>.
-function templateArgumentsOf(spelling: string | SymbolDefinition): string | undefined {
-  // A typedef can have top-level cv or a pointer after its template-id.
-  const raw = typeof spelling === 'string' ? spelling : (spelling.declaredType ?? '');
-  const type = typeof spelling === 'string' ? raw : raw.slice(0, raw.lastIndexOf('>') + 1);
+function templateArgumentsOf(type: string): string | undefined {
   const open = type.indexOf('<');
   if (open < 0) return;
   const args = type.slice(open);
@@ -422,23 +425,63 @@ function inheritedTemplateArguments(
   if (base && origin) return template.argumentsOf(base, edge.templateArguments, origin, child.args);
 }
 
+function receiverTemplateArguments(
+  receiver: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  resolve: ResolveArgument,
+  argumentsOf: TemplatePath['argumentsOf'],
+  shapes: ArgumentShapes | undefined,
+) {
+  if (!receiver.typeParameters?.length || !site.explicitReceiver) return;
+  const binding = findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, scopes, {
+    position: site.atRange,
+  });
+  if (!binding) return;
+  const raw = binding.rawName;
+  const open = raw.indexOf('<');
+  const alias = resolve(open < 0 ? raw : raw.slice(0, open).trimEnd(), binding, 'receiver');
+  if (typeof alias !== 'object') return argumentsOf(receiver, templateArgumentsOf(raw), binding);
+
+  // Transform<int> can name Carrier<int*>. Expand it using the same
+  // argument identities as the base qualifier. Lookup already checked
+  // any indirection after the template-id in a typedef.
+  const type = open < 0 ? alias.declaredType : raw;
+  if (!type) return;
+  const written = type.slice(0, type.lastIndexOf('>') + 1);
+  const applied = argumentsOf(undefined, '<' + written + '>', open < 0 ? alias : binding)?.[0];
+  const shape = applied && shapes?.get(applied.id);
+  return shape?.name === receiver.nodeId ? shape.args : undefined;
+}
+
+interface QualifiedBaseTemplate {
+  readonly target: SymbolDefinition;
+  readonly qualifier: string;
+  readonly candidates?: readonly SymbolDefinition[];
+  readonly applied?: BoundTemplate;
+}
+
+export function cppTemplateParameterKind(owner: SymbolDefinition, i: number) {
+  const at = owner.declarationRange;
+  return at ? cppTypeNameAt(owner.filePath, at)?.parameterKinds?.[i] : undefined;
+}
+
 /** Keep the access result for the matched specialization. The primary
  * class alone cannot distinguish Base<int> from Base<float>. */
 export function cppMatchesClassTemplate(
   receiver: SymbolDefinition,
-  target: SymbolDefinition,
-  qualifier: string | SymbolDefinition,
+  { target, qualifier, candidates, applied }: QualifiedBaseTemplate,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   resolve: ResolveArgument,
   access: CppAccessContext,
-  candidates?: readonly SymbolDefinition[],
 ): (BaseAccess & { readonly selected?: SymbolDefinition }) | undefined {
-  const written = templateArgumentsOf(qualifier);
-  if (!written || !target.typeParameters?.length) return;
+  const written = applied ? undefined : templateArgumentsOf(qualifier);
+  if ((!written && !applied) || !target.typeParameters?.length) return;
   // The ordinary access cache suffices for a single, fixed direct base.
   const parents = conversionParents.get(receiver.nodeId);
   if (
+    written &&
     !candidates &&
     parents?.length === 1 &&
     parents[0].id === target.nodeId &&
@@ -446,40 +489,13 @@ export function cppMatchesClassTemplate(
     CPP_FUNDAMENTAL_POINTEE.test(written.slice(1, -1))
   )
     return baseAccess(receiver.nodeId, target.nodeId, access);
-  const shapes: ArgumentShapes | undefined = candidates && new Map();
-  const argumentsOf = templateArgumentKeys(
-    scopes,
-    resolve,
-    (owner, i) => {
-      const at = owner.declarationRange;
-      return at ? cppTypeNameAt(owner.filePath, at)?.parameterKinds?.[i] : undefined;
-    },
-    shapes,
-  );
-  const wanted = argumentsOf(
-    target,
-    written,
-    typeof qualifier === 'string' ? undefined : qualifier,
-  );
+  const shapes: ArgumentShapes | undefined =
+    applied?.shapes ?? (candidates || receiver.typeParameters?.length ? new Map() : undefined);
+  const argumentsOf =
+    applied?.argumentsOf ?? templateArgumentKeys(scopes, resolve, cppTemplateParameterKind, shapes);
+  const wanted = applied?.wanted ?? argumentsOf(target, written);
   if (!wanted || wanted.includes(undefined)) return;
-  const binding =
-    receiver.typeParameters?.length && site.explicitReceiver
-      ? findReceiverTypeBinding(site.inScope, site.explicitReceiver.name, scopes, {
-          position: site.atRange,
-        })
-      : undefined;
-  const alias =
-    binding && !binding.rawName.includes('<')
-      ? resolve(binding.rawName, binding, 'receiver')
-      : undefined;
-  const instance = typeof alias === 'object' ? alias : binding;
-  const initial =
-    instance &&
-    argumentsOf(
-      receiver,
-      templateArgumentsOf('rawName' in instance ? instance.rawName : instance),
-      instance,
-    );
+  const initial = receiverTemplateArguments(receiver, site, scopes, resolve, argumentsOf, shapes);
   const path = inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, {
     wanted,
     initial,
@@ -587,24 +603,29 @@ export function clearCppMemberLookupState(): void {
   unaddressableMemberDefs.clear();
 }
 
-function permitsFixedTarget(param: SyntaxNode, head: string): boolean {
+function permitsFixedTarget(param: SyntaxNode, target: string | ReadonlySet<string>): boolean {
+  let name: string | undefined;
   switch (param.type) {
     case 'type_parameter_declaration':
-      return directChildOfType(param, 'type_identifier')?.text !== head;
+      name = directChildOfType(param, 'type_identifier')?.text;
+      break;
     case 'optional_type_parameter_declaration':
-      return param.childForFieldName('name')?.text !== head;
+      name = param.childForFieldName('name')?.text;
+      break;
     case 'parameter_declaration':
     case 'optional_parameter_declaration':
-      return param.childForFieldName('declarator')?.text !== head;
+      name = param.childForFieldName('declarator')?.text;
+      break;
     default:
       // Packs and template-template parameters need different matching rules.
       return false;
   }
+  return !name || (typeof target === 'string' ? name !== target : !target.has(name));
 }
 
-function parameterKind(param: SyntaxNode) {
+function parameterKind(param: SyntaxNode): CppParameterKind {
   if (param.type.endsWith('type_parameter_declaration')) return 'type';
-  return param.childForFieldName('type')?.text === 'auto' ? 'auto' : 'value';
+  return valueParameterKind(param.childForFieldName('type')?.text);
 }
 
 /** A fixed target needs no substitution. Count both type and value parameters,
@@ -616,18 +637,27 @@ function fixedAliasArity(alias: SyntaxNode, template: SyntaxNode) {
     !['type_identifier', 'qualified_identifier', 'template_type'].includes(target.type)
   )
     return;
-  const head = target.text.split(/::|</, 1)[0].trimEnd();
-  return templateParameterFacts(template, head);
+  // Box<T> can select a different specialization for every T. Inspect
+  // the entire type-id once, including nested arguments and array bounds.
+  const names =
+    target.type === 'type_identifier'
+      ? target.text
+      : new Set(
+          target
+            .descendantsOfType(['identifier', 'type_identifier', 'namespace_identifier'])
+            .map((node) => node.text),
+        );
+  return templateParameterFacts(template, names);
 }
 
 /** Only ordinary, fixed arities can be checked without instantiation. */
-function templateParameterFacts(template: SyntaxNode, head: string) {
+function templateParameterFacts(template: SyntaxNode, target: string | ReadonlySet<string>) {
   if (directChildOfType(template, 'requires_clause')) return;
   const parameterKinds: ReturnType<typeof parameterKind>[] = [];
   let required = 0;
   for (const param of template.childForFieldName('parameters')?.namedChildren ?? []) {
     if (param.type === 'comment') continue;
-    if (!permitsFixedTarget(param, head)) return;
+    if (!permitsFixedTarget(param, target)) return;
     parameterKinds.push(parameterKind(param));
     if (!param.type.startsWith('optional_')) required++;
   }
@@ -836,7 +866,7 @@ function validAliasArity({
     parameterKinds !== undefined &&
     (!Array.isArray(parameterKinds) ||
       (total !== undefined && total !== parameterKinds.length) ||
-      !parameterKinds.every((kind) => kind === 'type' || kind === 'value' || kind === 'auto'))
+      !parameterKinds.every(isCppParameterKind))
   )
     return false;
   if (total === undefined) return required === undefined;

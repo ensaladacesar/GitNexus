@@ -470,7 +470,12 @@ export const cppProvider = defineLanguage({
       ]
       declarator: (type_identifier) @name)
     (type_definition
-      declarator: [(pointer_declarator) (reference_declarator)] @name.declarator) @definition.typedef
+      declarator: [
+        (pointer_declarator)
+        (reference_declarator)
+        (function_declarator)
+        (array_declarator)
+      ] @name.declarator) @definition.typedef
   `,
   declaratorName(declarator) {
     if (declarator.parent?.type === 'type_definition') return cppTypedefName(declarator);

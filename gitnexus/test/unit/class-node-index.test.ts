@@ -9,6 +9,7 @@ import Parser from 'tree-sitter';
 import Cpp from 'tree-sitter-cpp';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { classNodeIndex } from '../../src/core/ingestion/workers/class-node-index.js';
+import { findClassNodeByQualifiedName } from '../../src/core/ingestion/workers/member-owner.js';
 import { providers } from '../../src/core/ingestion/languages/index.js';
 
 const parser = new Parser();
@@ -52,6 +53,20 @@ struct Box {};
     expect(index.byName.get('Box')?.startPosition.row).toBe(1);
     expect(index.byQualified.get('N.Box')?.node.startPosition.row).toBe(1);
     expect(index.byQualified.get('Box')?.node.startPosition.row).toBe(2);
+  });
+
+  it('finds the union that owns a detached method in the correct namespace', () => {
+    const tree = parser.parse(`
+      namespace A { union U { int a; }; }
+      namespace B { union U { int b; int read() const; }; }
+      int B::U::read() const { return b; }
+    `);
+    const definition = tree.rootNode.lastNamedChild;
+    if (!definition) throw new Error('Missing out-of-line method definition');
+    const owner = findClassNodeByQualifiedName(definition, cpp);
+    expect(owner?.type).toBe('union_specifier');
+    expect(owner?.id).toBe(classNodeIndex(tree.rootNode, cpp).byQualified.get('B.U')?.node.id);
+    expect(owner?.text).toContain('int b;');
   });
 
   it('is built once per tree, so repeated lookups add no child scans', () => {

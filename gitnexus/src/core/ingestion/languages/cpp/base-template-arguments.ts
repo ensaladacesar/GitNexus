@@ -2,7 +2,12 @@ import type { SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { parameterDelimiters, syntaxOffsets } from '../../utils/type-parameters.js';
 import { combineCppCv, type CppImplicitObject } from './implicit-object.js';
-import { canonicalArrayExtent, integerId, splitIntegerArgument } from './integer-literal.js';
+import {
+  boundIntegerId,
+  canonicalArrayExtent,
+  splitIntegerArgument,
+  type CppParameterKind,
+} from './integer-literal.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
 import {
   matchCppSpecializationTerms,
@@ -26,11 +31,12 @@ interface Argument {
   readonly id: string;
   readonly cv: CppImplicitObject['cv'];
   readonly reference?: 'lvalue-ref' | 'rvalue-ref';
+  readonly isValue?: true;
 }
 export type ArgumentList = readonly (Argument | undefined)[];
 export type ArgumentShapes = Map<string, { name: string; args: ArgumentList }>;
 type Term = CppTypeTerm | { readonly kind: 'constant'; readonly text: string };
-const VALUE_ARGUMENT = /^(?:[+-]?\d|'|true$|false$)/;
+const VALUE_ARGUMENT = /^(?:[+-]?\d|'|true$|false$|sizeof\()/;
 // One lookup can alternate between defaults and aliases in incomplete code.
 const MAX_DECLARATION_EXPANSIONS = 128;
 
@@ -99,7 +105,7 @@ function qualifiedName(term: Extract<CppTypeTerm, { name: string }>) {
 export function templateArgumentKeys(
   scopes: ScopeResolutionIndexes,
   resolve: ResolveArgument,
-  parameterKind: (owner: SymbolDefinition, index: number) => 'type' | 'value' | 'auto' | undefined,
+  parameterKind: (owner: SymbolDefinition, index: number) => CppParameterKind | undefined,
   shapes?: ArgumentShapes,
 ) {
   let compounds: Map<string, string> | undefined;
@@ -156,13 +162,8 @@ export function templateArgumentKeys(
     if (!parsed) return;
     const params = origin && 'nodeId' in origin ? origin.typeParameters : undefined;
     function lookup(name: string): Argument | undefined {
-      if (
-        CPP_FUNDAMENTAL_POINTEE.test(name) ||
-        name === 'true' ||
-        name === 'false' ||
-        /^(?:[+-]?\d|')/.test(name)
-      )
-        return { id: name, cv: 'none' };
+      if (CPP_FUNDAMENTAL_POINTEE.test(name)) return { id: name, cv: 'none' };
+      if (VALUE_ARGUMENT.test(name)) return { id: name, cv: 'none', isValue: true };
       const position = params?.findIndex((param) => param.name === name) ?? -1;
       if (position >= 0) return actual?.[position];
       const resolved = resolve(name, origin);
@@ -172,7 +173,7 @@ export function templateArgumentKeys(
     function key(term: Term): Argument | undefined {
       switch (term.kind) {
         case 'constant':
-          return { id: term.text, cv: 'none' };
+          return { id: term.text, cv: 'none', isValue: true };
         case 'named':
           return qualify(lookup(qualifiedName(term)), term.cv);
         case 'app': {
@@ -226,7 +227,7 @@ export function templateArgumentKeys(
     return args.every((arg, index) => {
       const kind = parameterKind(owner, index);
       if (!arg || !kind) return false;
-      return VALUE_ARGUMENT.test(arg.id) === (kind !== 'type');
+      return !!arg.isValue === (kind !== 'type');
     });
   }
 
@@ -239,15 +240,15 @@ export function templateArgumentKeys(
     if (owner.type === 'Typedef' && !validAliasArguments(owner, args)) return;
     for (let i = 0; i < args.length; i++) {
       const arg = args[i];
-      if (!arg || !VALUE_ARGUMENT.test(arg.id)) continue;
-      const id = integerId(arg.id, parameterKind(owner, i) === 'auto');
+      if (!arg?.isValue) continue;
+      const id = boundIntegerId(arg.id, parameterKind(owner, i));
       if (id !== arg.id) args[i] = { ...arg, id };
     }
     return args;
   }
 
   return (
-    owner: SymbolDefinition,
+    owner: SymbolDefinition | undefined,
     list: string | readonly CppTypeTerm[] | undefined,
     origin?: Origin,
     actual?: ArgumentList,
@@ -256,6 +257,14 @@ export function templateArgumentKeys(
     const args = substitute(list, origin, actual);
     return args && complete(owner, args);
   };
+}
+
+// The qualifier and each inherited argument list must use the same
+// interning table. Compound IDs have meaning only within one lookup.
+export interface BoundTemplate {
+  readonly wanted: ArgumentList;
+  readonly argumentsOf: ReturnType<typeof templateArgumentKeys>;
+  readonly shapes: ArgumentShapes;
 }
 
 export function sameTemplateArguments(wanted: ArgumentList, actual?: ArgumentList) {
