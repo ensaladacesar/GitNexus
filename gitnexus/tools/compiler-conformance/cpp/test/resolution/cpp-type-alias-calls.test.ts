@@ -1092,6 +1092,64 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const accessErrors = useFixture('cpp-template-access-errors', {
+    'main.cpp': `
+      template<class> struct Base { void run(); };
+      using Row = int[4];
+      struct Grid : Base<Row[3]> {};
+      struct Plain : Base<int[3][4]> {};
+      void reversed(Grid& v) { v.Base<int[4][3]>::run(); }
+      void transposed(Plain& v) { v.Base<Row[4]>::run(); }
+      void differentBound(Grid& v) { v.Base<int[3][5]>::run(); }
+      template<class> using I = int;
+      template<class T> using Keep = T;
+      template<class T> using Pointer = T*;
+      struct Ignore : Base<I<float>> {};
+      struct Indirect : Base<Pointer<const int>> {};
+      void wrongType(Ignore& v) { v.Base<float>::run(); }
+      void wrongParameter(Ignore& v) { v.Base<Keep<float>>::run(); }
+      void wrongPointer(Indirect& v) { v.Base<int*>::run(); }
+      template<class A, class B> struct Pair {};
+      struct Twice : Base<Pair<Keep<int>, Keep<float>>> {};
+      void repeated(Twice& v) { v.Base<Pair<int, int>>::run(); }
+      template<auto> struct Size { void run(); };
+      struct Hex : Size<0x80000000> {};
+      void otherType(Hex& v) { v.Size<2147483648>::run(); }
+      struct Signed : Size<-0x8000'0000LL> {};
+      void otherSign(Signed& v) { v.Size<2147483648LL>::run(); }
+
+      template<class T, class U = int> struct Select { void run(); };
+      template<> struct Select<int, int> {};
+      template<class T> class Select<T*, int> { void run(); };
+      struct Full : Select<int> {};
+      struct Partial : Select<int*> {};
+      void noPrimary(Full& v) { v.Select<Keep<int>>::run(); }
+      void privatePartial(Partial& v) { v.Select<Pointer<int>>::run(); }
+
+      struct Parent { protected: void run(); };
+      struct Derived : Parent {
+          friend void inspectBase(Parent&);
+          friend void inspect(Derived&);
+          friend struct Inspector;
+      };
+      struct Sibling : Parent {};
+      void inspectBase(Parent& v) { v.run(); }
+      void inspect(Derived& v, int) { v.run(); }
+      struct Inspector {
+          void base(Parent& v) { v.run(); }
+          void other(Sibling& v) { v.run(); }
+      };
+      struct Public { void run(); };
+      struct Middle : protected Public {};
+      struct Final : Middle { friend void wrongObject(Middle&); };
+      void wrongObject(Middle& v) { v.run(); }
+      void outsider(Final& v) { v.Public::run(); }
+      struct Hidden : private Public {};
+      struct Last : Hidden { friend void denied(Last&); };
+      void denied(Last& v) { v.Public::run(); }
+    `,
+  });
+
   const impl = 'Method:main.cpp:Impl.run#0';
   const api = 'Method:main.cpp:api.Impl.run#0';
   const header = 'Method:api.h:api.Impl.run#0';
@@ -1314,6 +1372,24 @@ describe('C++ type-alias qualified calls', () => {
     ['forbiddenVolatile', identityErrors, []],
     ['forbiddenBoth', identityErrors, []],
     ['namesake', identityErrors, []],
+    ['reversed', accessErrors, []],
+    ['transposed', accessErrors, []],
+    ['differentBound', accessErrors, []],
+    ['wrongType', accessErrors, []],
+    ['wrongParameter', accessErrors, []],
+    ['wrongPointer', accessErrors, []],
+    ['repeated', accessErrors, []],
+    ['otherType', accessErrors, []],
+    ['otherSign', accessErrors, []],
+    ['noPrimary', accessErrors, []],
+    ['privatePartial', accessErrors, []],
+    ['inspectBase', accessErrors, []],
+    ['inspect', accessErrors, []],
+    ['base', accessErrors, []],
+    ['other', accessErrors, []],
+    ['wrongObject', accessErrors, []],
+    ['outsider', accessErrors, []],
+    ['denied', accessErrors, []],
     ['outerFriend', selectionErrors, []],
     ['anonymousFriend', selectionErrors, []],
     ['signedInstead', selectionErrors, []],

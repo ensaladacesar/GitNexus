@@ -194,7 +194,13 @@ describe('C++ member-lookup capture side-channel', () => {
     expect(cppTypeNameAt(file, at(1))?.name).toBe('Forward');
     expect(cppTypeNameAt(file, at(2))?.name).toBe('api.detail');
     expect(cppTypeNameAt(file, at(4))?.templateArity).toBe(1);
-    expect(cppTypeNameAt(file, at(6))).toBeUndefined();
+    // A dependent alias can be substituted in a base argument without
+    // being a fixed-target alias usable for direct member lookup.
+    expect(cppTypeNameAt(file, at(6))).toMatchObject({
+      name: 'Dependent',
+      parameterKinds: ['type'],
+    });
+    expect(cppTypeNameAt(file, at(6))?.templateArity).toBeUndefined();
     // Typedef qualifiers travel with each definition, including worker replay.
     expect(cppTypeNameAt(file, at(7))).toBeUndefined();
     expect(cppTypeNameAt(file, at(8))).toBeUndefined();
@@ -216,9 +222,19 @@ describe('C++ member-lookup capture side-channel', () => {
       requiredTemplateArity: 0,
       parameterKinds: ['value'],
     });
-    expect(cppTypeNameAt(file, at(14))).toBeUndefined();
+    expect(cppTypeNameAt(file, at(14))).toMatchObject({
+      name: 'DependentMixed',
+      parameterKinds: ['type', 'value'],
+    });
+    expect(cppTypeNameAt(file, at(14))?.templateArity).toBeUndefined();
     expect(cppTypeNameAt(file, at(16))).toBeUndefined();
-    expect(cppTypeNameAt(file, at(18))).toBeUndefined();
+    expect(cppTypeNameAt(file, at(18))).toMatchObject({
+      name: 'DependentDefault',
+      parameterKinds: ['type'],
+    });
+    expect(cppTypeNameAt(file, at(18))?.templateArity).toBeUndefined();
+    const dependent = transferred.localDefs.find((def) => def.qualifiedName === 'DependentDefault');
+    expect(dependent?.typeParameters).toMatchObject([{ name: 'T', defaultType: 'Forward' }]);
     expect(cppTypeNameAt(file, at(22))).toMatchObject({
       name: 'Primary',
       templateArity: 2,

@@ -24,8 +24,10 @@ import { cppInlineNamespaceNames } from './adl.js';
 import { computeCppDeclarationArity } from './arity-metadata.js';
 import {
   sameTemplateArguments,
+  specializedBase,
   templateArgumentKeys,
   type ArgumentList,
+  type ArgumentShapes,
   type ResolveArgument,
 } from './base-template-arguments.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
@@ -238,14 +240,39 @@ export interface CppAccessContext {
   canNameProtectedType(declaring: string): boolean;
 }
 
+// [class.protected] A grant from D extends to protected members of D's
+// bases, but only on a D object or one of its subclasses. Walk the existing
+// ancestry of this object, never all friends or all classes in the project.
+function hasProtectedAccess(
+  declaring: string,
+  through: string,
+  access: CppAccessContext,
+  needsObject: boolean,
+): boolean {
+  const { caller } = access;
+  if (
+    caller &&
+    isAncestor(declaring, caller) &&
+    (!needsObject || caller === through || isAncestor(caller, through))
+  )
+    return true;
+  if (!isAncestor(declaring, through)) return false;
+  if (access.canAccessPrivate(through)) return true;
+  for (const base of ancestorsByDefId.get(through) ?? []) {
+    if (isAncestor(declaring, base) && access.canAccessPrivate(base)) return true;
+  }
+  return false;
+}
+
 function canTraverseBase(
   child: string,
   base: ConversionParent,
   access: CppAccessContext | undefined,
-  allowDerived: boolean,
+  through: string,
+  needsObject: boolean,
 ): boolean {
   if (base.isPublic || access?.canAccessPrivate(child)) return true;
-  return allowDerived && !!base.isProtected && !!access?.caller && isAncestor(child, access.caller);
+  return !!base.isProtected && !!access && hasProtectedAccess(child, through, access, needsObject);
 }
 
 // A non-virtual edge identifies a distinct base in its immediate object.
@@ -280,7 +307,7 @@ function inspectBasePaths(
   derived: string,
   target: string,
   access: CppAccessContext | undefined,
-  allowDerived: boolean,
+  object: string | undefined,
   template?: TemplatePath,
 ): BaseAccess | undefined {
   const pending: BasePath[] = [
@@ -317,7 +344,9 @@ function inspectBasePaths(
           parent.isVirtual ? parent.id : undefined,
           args,
         ),
-        accessible: current.accessible && canTraverseBase(current.id, parent, access, allowDerived),
+        accessible:
+          current.accessible &&
+          canTraverseBase(current.id, parent, access, object ?? derived, object !== undefined),
       });
     }
     return true;
@@ -328,13 +357,13 @@ function baseAccess(
   source: string,
   target: string,
   context?: CppAccessContext,
-  allowDerived = true,
+  object?: string,
 ): BaseAccess {
   if (source === target) return SAME_CLASS;
-  const key = `${source}\0${target}\0${context?.cacheKey ?? ''}\0${allowDerived}`;
+  const key = `${source}\0${target}\0${context?.cacheKey ?? ''}\0${object ?? ''}`;
   let access = accessibleBaseCache.get(key);
   if (access === undefined) {
-    access = inspectBasePaths(source, target, context, allowDerived) ?? UNKNOWN_BASE;
+    access = inspectBasePaths(source, target, context, object) ?? UNKNOWN_BASE;
     accessibleBaseCache.set(key, access);
   }
   return access;
@@ -403,22 +432,30 @@ export function cppMatchesClassTemplate(
   scopes: ScopeResolutionIndexes,
   resolve: ResolveArgument,
   access: CppAccessContext,
-): BaseAccess | undefined {
+  candidates?: readonly SymbolDefinition[],
+): (BaseAccess & { readonly selected?: SymbolDefinition }) | undefined {
   const written = templateArgumentsOf(qualifier);
   if (!written || !target.typeParameters?.length) return;
   // The ordinary access cache suffices for a single, fixed direct base.
   const parents = conversionParents.get(receiver.nodeId);
   if (
+    !candidates &&
     parents?.length === 1 &&
     parents[0].id === target.nodeId &&
     parents[0].templateArguments === written &&
     CPP_FUNDAMENTAL_POINTEE.test(written.slice(1, -1))
   )
     return baseAccess(receiver.nodeId, target.nodeId, access);
-  const argumentsOf = templateArgumentKeys(scopes, resolve, (owner, i) => {
-    const at = owner.declarationRange;
-    return !!at && cppTypeNameAt(owner.filePath, at)?.parameterKinds?.[i] === 'auto';
-  });
+  const shapes: ArgumentShapes | undefined = candidates && new Map();
+  const argumentsOf = templateArgumentKeys(
+    scopes,
+    resolve,
+    (owner, i) => {
+      const at = owner.declarationRange;
+      return at ? cppTypeNameAt(owner.filePath, at)?.parameterKinds?.[i] : undefined;
+    },
+    shapes,
+  );
   const wanted = argumentsOf(
     target,
     written,
@@ -443,12 +480,15 @@ export function cppMatchesClassTemplate(
       templateArgumentsOf('rawName' in instance ? instance.rawName : instance),
       instance,
     );
-  return inspectBasePaths(receiver.nodeId, target.nodeId, access, true, {
+  const path = inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, {
     wanted,
     initial,
     scopes,
     argumentsOf,
   });
+  if (!path || !candidates || !shapes) return path;
+  const selected = specializedBase(target, candidates, wanted, argumentsOf, shapes);
+  return selected && { ...path, selected };
 }
 
 type CppMemberSelection = ReceiverMemberResolution & {
@@ -467,7 +507,6 @@ export function cppCanAccessQualifiedMember(
   context: CppAccessContext,
   specialization?: BaseAccess,
 ): boolean {
-  const { caller } = context;
   const method = cppMethodObject(member.definition);
   const instance = method !== undefined && !method.isStatic;
   const declaring = member.foundIn ?? qualifier;
@@ -479,15 +518,13 @@ export function cppCanAccessQualifiedMember(
   }
   // [class.protected] restricts a non-static member of the designating
   // class. It does not restrict the object conversion in b.Base::f().
-  const allowedObject =
-    !instance || (!!caller && (caller === receiver || isAncestor(caller, receiver)));
-  const path = baseAccess(qualifier, declaring, context, allowedObject);
+  const path = baseAccess(qualifier, declaring, context, instance ? receiver : undefined);
   if (!path.accessible || (instance && !path.unique)) return false;
 
   const restricted = method?.isProtected ? 'protected' : 'private';
   const visibility = member.usingAccess ?? (method?.restrictedAccess ? restricted : 'public');
   if (visibility === 'public' || context.canAccessPrivate(declaring)) return true;
-  return visibility === 'protected' && allowedObject && !!caller && isAncestor(declaring, caller);
+  return visibility === 'protected' && hasProtectedAccess(declaring, receiver, context, instance);
 }
 
 /** A nested type has no object conversion. Its declaration can be
@@ -734,7 +771,14 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
       record(node, parts.map((part) => part.text).join('.'));
     } else if (node.type === 'alias_declaration' && node.parent?.type === 'template_declaration') {
       const arity = fixedAliasArity(node, node.parent);
-      if (arity) record(node, name.text, arity);
+      if (arity) {
+        record(node, name.text, arity);
+      } else {
+        // The target needs substitution. Record the kinds for nested
+        // arguments without offering it to the fixed-target shortcut.
+        const kinds = templateParameterFacts(node.parent, '')?.parameterKinds;
+        if (kinds) record(node, name.text, { parameterKinds: kinds });
+      }
     }
   }
 

@@ -4,7 +4,13 @@ import { parameterDelimiters, syntaxOffsets } from '../../utils/type-parameters.
 import { combineCppCv, type CppImplicitObject } from './implicit-object.js';
 import { canonicalArrayExtent, integerId, splitIntegerArgument } from './integer-literal.js';
 import { CPP_FUNDAMENTAL_POINTEE } from './interpret.js';
-import { parseCppTypeTerm, type CppTypeTerm, type CvFlag } from './template-specialization.js';
+import {
+  matchCppSpecializationTerms,
+  parseCppTypeTerm,
+  specializationPatterns,
+  type CppTypeTerm,
+  type CvFlag,
+} from './template-specialization.js';
 
 // An argument comes from the object declaration, a base specifier, or the
 // qualifier at the call site (no origin). Each has a different lookup scope.
@@ -14,7 +20,7 @@ type Origin = TypeRef | SymbolDefinition | undefined;
 export type ResolveArgument = (
   name: string,
   origin: Origin,
-  role?: 'receiver',
+  role?: 'receiver' | 'template',
 ) => string | SymbolDefinition | undefined;
 interface Argument {
   readonly id: string;
@@ -22,7 +28,9 @@ interface Argument {
   readonly reference?: 'lvalue-ref' | 'rvalue-ref';
 }
 export type ArgumentList = readonly (Argument | undefined)[];
+export type ArgumentShapes = Map<string, { name: string; args: ArgumentList }>;
 type Term = CppTypeTerm | { readonly kind: 'constant'; readonly text: string };
+const VALUE_ARGUMENT = /^(?:[+-]?\d|'|true$|false$)/;
 // One lookup can alternate between defaults and aliases in incomplete code.
 const MAX_DECLARATION_EXPANSIONS = 128;
 
@@ -91,7 +99,8 @@ function qualifiedName(term: Extract<CppTypeTerm, { name: string }>) {
 export function templateArgumentKeys(
   scopes: ScopeResolutionIndexes,
   resolve: ResolveArgument,
-  deduced: (owner: SymbolDefinition, index: number) => boolean,
+  parameterKind: (owner: SymbolDefinition, index: number) => 'type' | 'value' | 'auto' | undefined,
+  shapes?: ArgumentShapes,
 ) {
   let compounds: Map<string, string> | undefined;
   let expanding: Set<string> | undefined;
@@ -105,6 +114,7 @@ export function templateArgumentKeys(
     if (!id) {
       id = '#' + compounds.size;
       compounds.set(key, id);
+      shapes?.set(id, { name, args });
     }
     return { id, cv: 'none' };
   }
@@ -120,30 +130,32 @@ export function templateArgumentKeys(
     return type && { id: type.id, cv: element.cv };
   }
 
-  function aliasArgument(def: SymbolDefinition): Argument | undefined {
+  function aliasArgument(def: SymbolDefinition, actual?: ArgumentList): Argument | undefined {
     if (!def.declaredType) return;
-    if (aliases?.has(def.nodeId)) return aliases.get(def.nodeId);
+    // Memoize applications separately. The same declaration may be
+    // instantiated more than once in a single qualified base path.
+    const id = actual ? compound(def.nodeId, actual)?.id : def.nodeId;
+    if (!id) return;
+    if (aliases?.has(id)) return aliases.get(id);
     if (--remaining < 0) return;
     aliases ??= new Map();
     // Keep cycles unresolved and bound recursion through nested declarations.
-    aliases.set(def.nodeId, undefined);
-    const args = substitute('<' + def.declaredType + '>', def);
+    aliases.set(id, undefined);
+    const args = substitute('<' + def.declaredType + '>', def, actual);
     const result = args?.length === 1 ? args[0] : undefined;
-    aliases.set(def.nodeId, result);
+    aliases.set(id, result);
     return result;
   }
 
   function substitute(
-    list: string,
+    list: string | readonly CppTypeTerm[],
     origin?: Origin,
     actual?: ArgumentList,
   ): (Argument | undefined)[] | undefined {
-    const parsed = parseArguments(list, scopes);
+    const parsed = typeof list === 'string' ? parseArguments(list, scopes) : list;
     if (!parsed) return;
     const params = origin && 'nodeId' in origin ? origin.typeParameters : undefined;
     function lookup(name: string): Argument | undefined {
-      const position = params?.findIndex((param) => param.name === name) ?? -1;
-      if (position >= 0) return actual?.[position];
       if (
         CPP_FUNDAMENTAL_POINTEE.test(name) ||
         name === 'true' ||
@@ -151,6 +163,8 @@ export function templateArgumentKeys(
         /^(?:[+-]?\d|')/.test(name)
       )
         return { id: name, cv: 'none' };
+      const position = params?.findIndex((param) => param.name === name) ?? -1;
+      if (position >= 0) return actual?.[position];
       const resolved = resolve(name, origin);
       if (!resolved) return;
       return typeof resolved === 'string' ? { id: resolved, cv: 'none' } : aliasArgument(resolved);
@@ -162,10 +176,14 @@ export function templateArgumentKeys(
         case 'named':
           return qualify(lookup(qualifiedName(term)), term.cv);
         case 'app': {
-          const template = lookup(qualifiedName(term));
+          const template = resolve(qualifiedName(term), origin, 'template');
           if (!template) return;
-          const args = complete(scopes.defs.get(template.id), term.args.map(key));
-          return args && qualify(compound(template.id, args), term.cv);
+          const owner = typeof template === 'string' ? scopes.defs.get(template) : template;
+          const args = complete(owner, term.args.map(key));
+          if (!args) return;
+          const type =
+            typeof template === 'string' ? compound(template, args) : aliasArgument(template, args);
+          return qualify(type, term.cv);
         }
         case 'pointer':
           return qualify(compound('*', [key(term.pointee)]), term.cv);
@@ -203,16 +221,26 @@ export function templateArgumentKeys(
     return true;
   }
 
+  function validAliasArguments(owner: SymbolDefinition, args: ArgumentList) {
+    if (owner.typeParameters?.length !== args.length) return false;
+    return args.every((arg, index) => {
+      const kind = parameterKind(owner, index);
+      if (!arg || !kind) return false;
+      return VALUE_ARGUMENT.test(arg.id) === (kind !== 'type');
+    });
+  }
+
   function complete(
     owner: SymbolDefinition | undefined,
     args: (Argument | undefined)[],
   ): ArgumentList | undefined {
     if (!owner) return args;
     if (!fillDefaults(owner, args)) return;
+    if (owner.type === 'Typedef' && !validAliasArguments(owner, args)) return;
     for (let i = 0; i < args.length; i++) {
       const arg = args[i];
-      if (!arg || !/^(?:[+-]?\d|'|true$|false$)/.test(arg.id)) continue;
-      const id = integerId(arg.id, deduced(owner, i));
+      if (!arg || !VALUE_ARGUMENT.test(arg.id)) continue;
+      const id = integerId(arg.id, parameterKind(owner, i) === 'auto');
       if (id !== arg.id) args[i] = { ...arg, id };
     }
     return args;
@@ -220,7 +248,7 @@ export function templateArgumentKeys(
 
   return (
     owner: SymbolDefinition,
-    list: string | undefined,
+    list: string | readonly CppTypeTerm[] | undefined,
     origin?: Origin,
     actual?: ArgumentList,
   ): ArgumentList | undefined => {
@@ -239,4 +267,68 @@ export function sameTemplateArguments(wanted: ArgumentList, actual?: ArgumentLis
       return arg.id === other.id && arg.cv === other.cv && arg.reference === other.reference;
     })
   );
+}
+
+// Only a class with visible specializations needs a structural comparison.
+// Keep interned class identities and bound the walk even for an alias that
+// repeatedly doubles its argument (Pair<T, T>).
+function argumentTerms(args: ArgumentList, shapes: ArgumentShapes) {
+  let remaining = MAX_DECLARATION_EXPANSIONS;
+  function term(arg: Argument): CppTypeTerm | undefined {
+    if (--remaining < 0) return;
+    if (arg.reference) {
+      const target = term({ id: arg.id, cv: arg.cv });
+      return target && { kind: arg.reference, target };
+    }
+    const shape = shapes.get(arg.id);
+    const cv = new Set<CvFlag>();
+    if (arg.cv.includes('const')) cv.add('const');
+    if (arg.cv.includes('volatile')) cv.add('volatile');
+    if (!shape) return { kind: 'named', name: arg.id, qualifier: '', cv };
+    const first = shape.args[0];
+    if (first && shape.name === '[]') {
+      const element = term({ id: first.id, cv: arg.cv });
+      return element && { kind: 'array', element, bound: shape.args[1]?.id ?? null };
+    }
+    if (first && shape.name === '*') {
+      const pointee = term(first);
+      return pointee && { kind: 'pointer', pointee, cv };
+    }
+    const nested = list(shape.args);
+    return nested && { kind: 'app', name: shape.name, qualifier: '', args: nested, cv };
+  }
+  function list(items: ArgumentList): CppTypeTerm[] | undefined {
+    const terms: CppTypeTerm[] = [];
+    for (const item of items) {
+      const value = item && term(item);
+      if (!value) return;
+      terms.push(value);
+    }
+    return terms;
+  }
+  return list(args);
+}
+
+export function specializedBase(
+  primary: SymbolDefinition,
+  candidates: readonly SymbolDefinition[],
+  wanted: ArgumentList,
+  argumentsOf: ReturnType<typeof templateArgumentKeys>,
+  shapes: ArgumentShapes,
+) {
+  const terms = argumentTerms(wanted, shapes);
+  if (!terms) return;
+  let incomplete = false;
+  const match = matchCppSpecializationTerms(candidates, terms, (def, paramNames) => {
+    const params = def.typeParameters?.map(({ name }) => ({ id: name, cv: 'none' as const }));
+    // Declaration arguments can have whitespace removed (constT*).
+    // Parse them with the specialization's own parameter names.
+    const list = def.templateArguments && specializationPatterns(def.templateArguments, paramNames);
+    const bound = argumentsOf(primary, list, def, params);
+    const patterns = bound && argumentTerms(bound, shapes);
+    if (!patterns) incomplete = true;
+    return patterns;
+  });
+  if (incomplete || match === 'ambiguous') return;
+  return match[0] ?? primary;
 }

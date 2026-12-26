@@ -515,6 +515,17 @@ describe('B2 — template type unifier & partial specialization ordering (#1896)
     );
   });
 
+  it('deduces the outer bound first and preserves the inner array type', () => {
+    const bindings = new Map<string, CppTypeTerm>();
+    const matrix = parseCppTypeTerm('int[3][4]');
+    expect(matrix && canonicalCppTypeTerm(matrix)).toBe('int[3][4]');
+    expect(unifyCppTypePattern('T[N]', 'int[3][4]', new Set(['T', 'N']), bindings)).toBe(true);
+    const element = bindings.get('T');
+    const bound = bindings.get('N');
+    expect(element && canonicalCppTypeTerm(element)).toBe('int[4]');
+    expect(bound && canonicalCppTypeTerm(bound)).toBe('3');
+  });
+
   it('unifies pointer, array-bound, nested container, and repeated-param patterns', () => {
     const b1 = new Map<string, CppTypeTerm>();
     expect(unifyCppTypePattern('T*', 'const int*', new Set(['T']), b1)).toBe(true);

@@ -511,8 +511,10 @@ export function emitCppScopeCaptures(
       nodeMap['@declaration.function'] ?? nodeMap['@declaration.method'],
       'function_definition',
     );
-    // Union declarations have a single capture, even for partial specializations.
-    const template = (callable ?? nodeMap['@declaration.union'])?.parent;
+    // Alias templates need the parameter names and defaults at the point
+    // of declaration, just as functions and class templates do.
+    const template = (callable ?? nodeMap['@declaration.union'] ?? nodeMap['@declaration.typedef'])
+      ?.parent;
     const parameters =
       template?.type === 'template_declaration'
         ? template.childForFieldName('parameters')

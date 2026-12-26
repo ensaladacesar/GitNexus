@@ -48,14 +48,18 @@ export function characterId(text: string, deduced: boolean): string | undefined 
   return deduced ? String.raw`'\x${value.toString(16)}'` : String(value);
 }
 
-// [lex.icon] Hexadecimal, octal and binary have the same candidate types.
-// An unsuffixed operand can select unsigned int before trying signed long.
-// Without a target data model, an intervening unary minus may wrap.
+// [lex.icon] Both LP64 and LLP64 select unsigned int for an unsuffixed
+// non-decimal literal in this range, before trying signed long.
+function implicitUnsignedInt(digits: string, value: bigint) {
+  return digits.startsWith('0') && value > 0x7fffffffn && value <= 0xffffffffn;
+}
+
+// A long can still have different widths. Preserve the radix category
+// if the type or the result of unary minus depends on that choice.
 function mayWrapBeforeConversion(digits: string, suffix: string, value: bigint) {
-  if (digits[0] !== '0') return false;
-  if (suffix === 'll') return value > 0x7fff_ffff_ffff_ffffn;
-  if (suffix === 'l') return value > 0x7fff_ffffn;
-  return value > 0x7fffn;
+  if (!digits.startsWith('0')) return false;
+  if (suffix === 'l' || suffix === 'z') return value > 0x7fffffffn;
+  return value > 0x7f_ff_ff_ff_ff_ff_ff_ffn;
 }
 
 // Keep the literal type for a deduced parameter. Large literals without
@@ -66,15 +70,21 @@ export function integerId(
   literal = splitIntegerArgument(text),
 ): string {
   if (!literal) return nonIntegerId(text, deduced);
-  const suffix = literal.suffix.toLowerCase().replace(/^(l{1,2}|z)u$/, 'u$1');
-  const unsigned = suffix.startsWith('u');
   const value = integerLiteralValue(literal.digits);
   if (value === undefined) return text;
+  let suffix = literal.suffix.toLowerCase().replace(/^(l{1,2}|z)u$/, 'u$1');
+  if (!suffix && implicitUnsignedInt(literal.digits, value)) suffix = 'u';
+  const unsigned = suffix.startsWith('u');
   const negative = value !== 0n && text.startsWith('-');
-  if (negative && !unsigned && mayWrapBeforeConversion(literal.digits, suffix, value)) {
-    return '-0x' + value.toString(16) + suffix;
+  // Non-decimal forms share the same candidate types. Keep them distinct
+  // from decimal, but ignore digit separators, case and leading zeroes.
+  if (
+    !unsigned &&
+    (negative || deduced) &&
+    mayWrapBeforeConversion(literal.digits, suffix, value)
+  ) {
+    return (negative ? '-0x' : '0x') + value.toString(16) + suffix;
   }
-  if (deduced && !unsigned && value > 0x7fffffffn) return text;
   // Unary minus wraps at the width of the unsigned operand. Preserve
   // that width instead of assuming a particular data model.
   return (negative ? '-' : '') + value + (deduced || (negative && unsigned) ? suffix : '');

@@ -160,21 +160,33 @@ function parseDeclaratorTerm(text: string, knownParamNames?: TemplateSpelling): 
   return parseBaseTerm(s, knownParamNames);
 }
 
-function parseArrayTerm(s: string, knownParamNames?: TemplateSpelling): CppTypeTerm | null {
-  const openIdx = findMatchingOpenBracket(s, s.length - 1);
-  if (openIdx <= 0) return null;
-  const boundRaw = s.slice(openIdx + 1, -1).trim();
-  const element = parseDeclaratorTerm(s.slice(0, openIdx), knownParamNames);
-  if (element === null) return null;
+function arrayBound(bound: string) {
+  if (!bound) return null;
   if (
-    boundRaw.length > 0 &&
-    !VALID_SIMPLE_NAME_RE.test(boundRaw) &&
-    !splitIntegerArgument(boundRaw) &&
-    !characterId(boundRaw, false)
+    VALID_SIMPLE_NAME_RE.test(bound) ||
+    splitIntegerArgument(bound) ||
+    characterId(bound, false)
   ) {
-    return null;
+    return canonicalArrayExtent(bound);
   }
-  return { kind: 'array', element, bound: boundRaw ? canonicalArrayExtent(boundRaw) : null };
+}
+
+function parseArrayTerm(s: string, knownParamNames?: TemplateSpelling): CppTypeTerm | null {
+  // [dcl.array] The first bound is outermost. Build int[3][4] by applying
+  // [4] to int first, just as for Row[3] with Row = int[4].
+  const bounds: (string | null)[] = [];
+  do {
+    const open = findMatchingOpenBracket(s, s.length - 1);
+    if (open <= 0) return null;
+    const bound = arrayBound(s.slice(open + 1, -1).trim());
+    if (bound === undefined) return null;
+    bounds.push(bound);
+    s = s.slice(0, open).trimEnd();
+  } while (s.endsWith(']'));
+  let element = parseDeclaratorTerm(s, knownParamNames);
+  if (!element) return null;
+  for (const bound of bounds) element = { kind: 'array', element, bound };
+  return element;
 }
 
 function peelTrailingPointer(text: string): { rest: string; cv: ReadonlySet<CvFlag> } | null {
@@ -481,8 +493,14 @@ export function canonicalCppTypeTerm(term: CppTypeTerm): string {
       return `${canonicalCppTypeTerm(term.target)}&`;
     case 'rvalue-ref':
       return `${canonicalCppTypeTerm(term.target)}&&`;
-    case 'array':
-      return `${canonicalCppTypeTerm(term.element)}[${term.bound ?? ''}]`;
+    case 'array': {
+      let dimensions = '';
+      while (term.kind === 'array') {
+        dimensions += `[${term.bound ?? ''}]`;
+        term = term.element;
+      }
+      return canonicalCppTypeTerm(term) + dimensions;
+    }
   }
 }
 
@@ -781,7 +799,16 @@ export function isCppPatternMoreSpecialized(
     aTerms.push(ta);
     bTerms.push(tb);
   }
-  const adjust = options?.adjustCallParam === true;
+  return moreSpecializedTerms(aTerms, aParams, bTerms, bParams, options?.adjustCallParam === true);
+}
+
+function moreSpecializedTerms(
+  aTerms: readonly CppTypeTerm[],
+  aParams: ReadonlySet<string>,
+  bTerms: readonly CppTypeTerm[],
+  bParams: ReadonlySet<string>,
+  adjust = false,
+): boolean {
   const skolemA = aTerms.map((t) => substituteSkolems(t, aParams, '__gn_skolem_a_'));
   const skolemB = bTerms.map((t) => substituteSkolems(t, bParams, '__gn_skolem_b_'));
   const bMatchesA = canUnifyTermSequence(bTerms, skolemA, bParams, adjust);
@@ -816,13 +843,12 @@ function termReferencesInScopeTypeParameter(
 interface ParsedPartialSpec {
   readonly def: SymbolDefinition;
   readonly patterns: readonly CppTypeTerm[];
-  readonly rawPatterns: readonly string[];
   readonly paramNames: ReadonlySet<string>;
 }
 
-function specializationPatterns(
+export function specializationPatterns(
   rawPatterns: readonly string[],
-  paramNames: ReadonlySet<string>,
+  paramNames?: ReadonlySet<string>,
 ): CppTypeTerm[] | undefined {
   const patterns: CppTypeTerm[] = [];
   for (const raw of rawPatterns) {
@@ -842,31 +868,30 @@ function specializationArguments(args: readonly string[], kinds: ParameterKinds)
   return args.map((raw, i) => (kinds[i] === 'value' ? integerId(raw.trim(), false) : raw));
 }
 
+type SpecializationPatterns = (
+  def: SymbolDefinition,
+  params?: ReadonlySet<string>,
+) => readonly CppTypeTerm[] | undefined;
+
 function collectSpecializations(
   candidates: readonly SymbolDefinition[],
   parsedWanted: readonly CppTypeTerm[],
-  kinds: ParameterKinds,
+  patternsFor: SpecializationPatterns,
 ) {
   // Redeclarations with the same node id represent one specialization.
   const explicit = new Map<string, SymbolDefinition>();
   const partialCandidates: ParsedPartialSpec[] = [];
   for (const def of candidates) {
-    if (def.templateArguments?.length !== parsedWanted.length) continue;
-    const defArgs = specializationArguments(def.templateArguments, kinds);
-
-    const typeParams = def.typeParameters;
-    if (typeParams === undefined || typeParams.length === 0) {
-      const matches = defArgs.every((raw, index) => {
-        const term = parseCppTypeTerm(raw);
-        return term !== null && termsEqual(term, parsedWanted[index]);
-      });
-      if (matches) explicit.set(def.nodeId, def);
-      continue;
+    const paramNames = def.typeParameters?.length
+      ? new Set(def.typeParameters.map((p) => p.name))
+      : undefined;
+    const patterns = patternsFor(def, paramNames);
+    if (patterns?.length !== parsedWanted.length) continue;
+    if (paramNames) {
+      partialCandidates.push({ def, patterns, paramNames });
+    } else if (patterns.every((term, index) => termsEqual(term, parsedWanted[index]))) {
+      explicit.set(def.nodeId, def);
     }
-
-    const paramNames = new Set(typeParams.map((p) => p.name));
-    const patterns = specializationPatterns(defArgs, paramNames);
-    if (patterns) partialCandidates.push({ def, patterns, rawPatterns: defArgs, paramNames });
   }
   return { uniqueExplicit: [...explicit.values()], partialCandidates };
 }
@@ -894,11 +919,24 @@ export function matchCppTemplateSpecializations(
     parsedWanted.push(parsed);
   }
 
+  return matchCppSpecializationTerms(candidates, parsedWanted, (def, params) => {
+    if (def.templateArguments?.length !== parsedWanted.length) return;
+    return specializationPatterns(specializationArguments(def.templateArguments, kinds), params);
+  });
+}
+
+// Qualified bases already have their aliases and defaults bound. Share
+// the same partial ordering without converting their types back to source.
+export function matchCppSpecializationTerms(
+  candidates: readonly SymbolDefinition[],
+  parsedWanted: readonly CppTypeTerm[],
+  patternsFor: SpecializationPatterns,
+): readonly SymbolDefinition[] | 'ambiguous' {
   // 1. Explicit full specializations (`template<> struct S<int*>`) take precedence.
   const { uniqueExplicit, partialCandidates } = collectSpecializations(
     candidates,
     parsedWanted,
-    kinds,
+    patternsFor,
   );
   if (uniqueExplicit.length === 1) return uniqueExplicit;
   if (uniqueExplicit.length > 1) return 'ambiguous';
@@ -932,10 +970,10 @@ function selectPartialSpecialization(
       !matchingPartials.some(
         (other) =>
           other !== candidate &&
-          isCppPatternMoreSpecialized(
-            other.rawPatterns,
+          moreSpecializedTerms(
+            other.patterns,
             other.paramNames,
-            candidate.rawPatterns,
+            candidate.patterns,
             candidate.paramNames,
           ),
       ),
@@ -946,12 +984,7 @@ function selectPartialSpecialization(
   const dominatesAll = matchingPartials.every(
     (other) =>
       other === winner ||
-      isCppPatternMoreSpecialized(
-        winner.rawPatterns,
-        winner.paramNames,
-        other.rawPatterns,
-        other.paramNames,
-      ),
+      moreSpecializedTerms(winner.patterns, winner.paramNames, other.patterns, other.paramNames),
   );
   return dominatesAll ? [winner.def] : 'ambiguous';
 }

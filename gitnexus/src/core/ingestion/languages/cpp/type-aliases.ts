@@ -114,6 +114,7 @@ interface AliasIndex {
     string,
     Candidates<
       DeclarationPoint & {
+        readonly id?: DefId;
         readonly args?: readonly string[];
       }
     >
@@ -411,8 +412,13 @@ function indexClassAliases(scope: Scope, index: AliasIndex): void {
   const fact = cppTypeNameAt(scope.filePath, scope.range);
   if (fact?.specialization) {
     const name = classSpecializationKey(scope, fact.name, index);
-    const args = scope.ownedDefs.find((def) => def.ownerId === def.nodeId)?.templateArguments;
-    addScope(index.specializations, name, { file: scope.filePath, at: fact, args });
+    const self = scope.ownedDefs.find((def) => def.ownerId === def.nodeId);
+    addScope(index.specializations, name, {
+      file: scope.filePath,
+      at: fact,
+      id: self?.nodeId,
+      args: self?.templateArguments,
+    });
   }
   if (scope.parent !== null && !scope.ownedDefs.length) {
     if (!fact || fact.specialization) return;
@@ -1529,7 +1535,7 @@ function templateArgumentName(
   origin: SymbolDefinition | TypeRef | undefined,
   site: ReferenceSite,
   index: AliasIndex,
-  role?: 'receiver',
+  role?: 'receiver' | 'template',
 ) {
   const { scopes } = index;
   let id: ScopeId | null | undefined = site.inScope;
@@ -1551,6 +1557,9 @@ function templateArgumentName(
   const type = lookupType(name, from, use);
   if (!type || 'tag' in type) return;
   if (!isAlias(type)) return type.nodeId;
+  // Keep an alias template intact until its arguments can be substituted.
+  if (role === 'template') return type.typeParameters?.length ? type : undefined;
+  if (!role && type.typeParameters?.length) return;
   return aliasTemplateArgument(type, use, role);
 }
 
@@ -1568,6 +1577,69 @@ function aliasTemplateArgument(type: SymbolDefinition, use: Use, role?: 'receive
   return index.templateAliases.get(type.nodeId) ?? target.nodeId;
 }
 
+// Inheritance identifies the primary. Only specializations visible at
+// the use site can replace its member declarations.
+function visibleSpecializations(
+  primary: SymbolDefinition,
+  file: string,
+  point: Position | undefined,
+  index: AliasIndex,
+) {
+  if (!index.specializations.size || !point || !primary.qualifiedName) return;
+  const scope = classScope(primary.nodeId, index.scopes);
+  if (!scope) return;
+  const name = classSpecializationKey(scope, aliasLeafName(primary.qualifiedName), index);
+  const group = index.specializations.get(name);
+  if (!group) return;
+  const use = { file, point, index: indexForTranslationUnit(index, file) };
+  const defs: SymbolDefinition[] = [];
+  for (const candidate of candidates(group, use)) {
+    if (!visible(candidate.file, candidate.at, use)) continue;
+    const def = candidate.id && index.scopes.defs.get(candidate.id);
+    if (!def?.templateArguments) return null;
+    defs.push(def);
+  }
+  return defs.length ? defs : undefined;
+}
+
+// In d.Base::Key::f access to the first name is checked even if Key
+// is public. ::Base and unrelated external names bypass injection.
+function injectedNameOwner(
+  path: string,
+  alias: NonNullable<ReturnType<typeof resolveAlias>>,
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  index: AliasIndex,
+) {
+  const base = aliasBaseName(path, path.indexOf('<'));
+  const separator = base.indexOf('::');
+  if (separator === 0) return;
+  if (separator < 0) return isAlias(alias.definition) ? undefined : alias.target.nodeId;
+  const first = resolveAlias(
+    base.slice(0, separator),
+    site.inScope,
+    site.atRange,
+    index,
+    site,
+    owner,
+  );
+  if (!first || isAlias(first.definition)) return;
+  const id = first.target.nodeId;
+  if (id === owner.nodeId || index.scopes.methodDispatch.mroFor(owner.nodeId).includes(id))
+    return id;
+}
+
+function qualifiedMemberPath(site: ReferenceSite) {
+  const name = site.rawQualifiedName;
+  if (!name) return;
+  const member = name.lastIndexOf('::');
+  if (member < 0 || name.slice(member + 2).trim() !== site.name) return;
+  // aliasBaseName normalizes the type prefix. A :: inside a template
+  // argument may be literal data, so preserve the argument spelling.
+  const written = name.slice(0, member).trim();
+  return written.includes('<') ? written : normalizeSeparators(written);
+}
+
 /** In object.Alias::f(), look up Alias in the object's class before the
  * surrounding scope. Explicit qualification selects that class's member,
  * even if a derived declaration hides or overrides it. */
@@ -1578,17 +1650,11 @@ export function cppQualifiedMemberOwner(
   access?: CppAccessContext,
 ) {
   const index = byPass.get(scopes);
-  const name = site.rawQualifiedName;
-  if (!name || !index) return;
-  const member = name.lastIndexOf('::');
-  if (member < 0 || name.slice(member + 2).trim() !== site.name) return;
-  // aliasBaseName normalizes the type prefix. A :: inside a template
-  // argument may be literal data, so preserve the argument spelling.
-  const written = name.slice(0, member).trim();
-  const path = written.includes('<') ? written : normalizeSeparators(written);
+  const path = qualifiedMemberPath(site);
+  if (!path || !index) return;
   const alias = resolveAlias(path, site.inScope, site.atRange, index, site, owner);
   if (!alias || alias.indirection) return;
-  const { target } = alias;
+  let { target } = alias;
   const angle = path.indexOf('<');
   if (
     owner.nodeId !== target.nodeId &&
@@ -1597,7 +1663,9 @@ export function cppQualifiedMemberOwner(
     return;
   let specialization: BaseAccess | undefined;
   if (alias.template || (angle >= 0 && !isAlias(alias.definition))) {
-    specialization = cppMatchesClassTemplate(
+    const specs = visibleSpecializations(target, alias.file, site.atRange, index);
+    if (specs === null) return;
+    const matched = cppMatchesClassTemplate(
       owner,
       target,
       alias.template ?? path,
@@ -1605,26 +1673,14 @@ export function cppQualifiedMemberOwner(
       scopes,
       (argument, origin, role) => templateArgumentName(argument, origin, site, index, role),
       access ?? cppAccessCaller(site.inScope, scopes),
+      specs,
     );
-    if (!specialization) return;
+    if (!matched) return;
+    specialization = matched;
+    target = matched.selected ?? target;
   }
-  // In d.Base::Key::f access to the first name is checked even if
-  // Key is public. ::Base and unrelated external names bypass injection.
-  const base = aliasBaseName(path, angle);
-  const separator = base.indexOf('::');
-  if (separator === 0) return { target, specialization };
-  const first =
-    separator < 0
-      ? alias
-      : resolveAlias(base.slice(0, separator), site.inScope, site.atRange, index, site, owner);
-  if (!first || isAlias(first.definition)) return { target, specialization };
-  const nameOwner = first.target.nodeId;
-  if (
-    nameOwner &&
-    nameOwner !== owner.nodeId &&
-    !scopes.methodDispatch.mroFor(owner.nodeId).includes(nameOwner)
-  )
-    return { target, specialization };
+  const injected = injectedNameOwner(path, alias, owner, site, index);
+  const nameOwner = injected === alias.target.nodeId ? target.nodeId : injected;
   return { target, nameOwner, specialization };
 }
 

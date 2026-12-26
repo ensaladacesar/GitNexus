@@ -70,6 +70,12 @@
     "edges": 29
   },
   {
+    "project": "cpp-template-access",
+    "families": ["read"],
+    "sites": 42,
+    "edges": 42
+  },
+  {
     "project": "cpp-template-selection",
     "families": ["read"],
     "sites": 29,
