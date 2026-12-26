@@ -1210,6 +1210,53 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const introductionErrors = useFixture('cpp-template-introduction-errors', {
+    'main.cpp': `
+      template<auto N> struct Tag { void run(); };
+      template<short N> using Small = Tag<N>;
+      template<unsigned short N> using Positive = Tag<N>;
+      struct Short : Tag<1> {};
+      void notInt(Short& v) { v.Small<1>::run(); }
+      void notUnsigned(Short& v) { v.Positive<1>::run(); }
+      template<class T> struct Outer { void run(); };
+      struct One : Outer<Small<1>> {};
+      void notSame(One& v) { v.Outer<Positive<1>>::run(); }
+      void notWidened(One& v) { v.Outer<Tag<1>>::run(); }
+      struct Maximum : Tag<0xffffffffffffffffll> {};
+      void wrongLimit(Maximum& v) { v.Tag<9223372036854775807ll>::run(); }
+      void wrongSign(Maximum& v) { v.Tag<-1ll>::run(); }
+      template<class T> struct Source { void run(); };
+      struct Left : Source<int> {};
+      struct Right : Source<int> {};
+      struct Both : Left, Right { using Source<int>::run; };
+      void duplicate(Both& v) { v.run(); }
+      struct Missing : Source<int>, Source<float> {};
+      void noChoice(Missing& v) { v.run(); }
+      struct Tied : Source<int>, Source<float> { using Source<int>::run; using Source<float>::run; };
+      void overloaded(Tied& v) { v.run(); }
+      struct Private : Source<int>, Source<float> { private: using Source<int>::run; };
+      void inaccessible(Private& v) { v.run(); }
+      struct Protected : Source<int>, Source<float> { protected: using Source<float>::run; };
+      void nonMember(Protected& v) { v.run(); }
+      namespace A { template<class> struct Base { void run(); }; }
+      namespace B::inner { template<class> struct Base { void run(); }; }
+      using A::Base;
+      template<class T> struct Derived : Base<T> {
+        void importedUnqualified() { run(); }
+      };
+
+      template<class T> struct Static { static void run(); };
+      struct StaticTie : Static<int>, Static<float> { using Static<int>::run; using Static<float>::run; };
+      void duplicateStatic(StaticTie& v) { v.run(); }
+      template<class T> struct Explicit { void run(); };
+      template<> struct Explicit<int> { void run(int); };
+      struct Chosen : Explicit<int>, Explicit<char> { using Explicit<int>::run; };
+      void missingIntroducedArgument(Chosen& v) { v.run(); }
+      template<class T> struct Carrier : Explicit<T>, Explicit<char> { using Explicit<T>::run; };
+      void missingThroughTemplate(Carrier<int>& v) { v.run(); }
+    `,
+  });
+
   const impl = 'Method:main.cpp:Impl.run#0';
   const api = 'Method:main.cpp:api.Impl.run#0';
   const header = 'Method:api.h:api.Impl.run#0';
@@ -1469,6 +1516,21 @@ describe('C++ type-alias qualified calls', () => {
     ['fixedReceiver', bindingErrors, []],
     ['chainedReceiver', bindingErrors, []],
     ['secondReceiver', bindingErrors, []],
+    ['notInt', introductionErrors, []],
+    ['notUnsigned', introductionErrors, []],
+    ['notSame', introductionErrors, []],
+    ['notWidened', introductionErrors, []],
+    ['wrongLimit', introductionErrors, []],
+    ['wrongSign', introductionErrors, []],
+    ['duplicate', introductionErrors, []],
+    ['noChoice', introductionErrors, []],
+    ['overloaded', introductionErrors, []],
+    ['inaccessible', introductionErrors, []],
+    ['nonMember', introductionErrors, []],
+    ['importedUnqualified', introductionErrors, []],
+    ['duplicateStatic', introductionErrors, []],
+    ['missingIntroducedArgument', introductionErrors, []],
+    ['missingThroughTemplate', introductionErrors, []],
     ['inspectBase', accessErrors, []],
     ['inspect', accessErrors, []],
     ['base', accessErrors, []],

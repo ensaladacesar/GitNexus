@@ -385,28 +385,77 @@ function resolveUsingMembers(
   return { target, members };
 }
 
-/** Preserve unresolved header declarations in the ordinary pre-finalize scope facts. */
-export function populateCppIncludedUsingClaims(
-  parsedFiles: ParsedFile[],
-  resolveInclude: (parsed: ParsedFile, imported: ParsedImport) => string | readonly string[] | null,
-): void {
-  const namedByFile = new Map<
-    string,
-    { owner: Scope; declarations: readonly CppUsingDeclaration[] }
-  >();
-  for (const parsed of parsedFiles) {
-    const declarations = usingDeclarations(parsed).filter(
-      (declaration) =>
-        declaration.alias === undefined &&
-        declaration.name !== undefined &&
-        owningScope(parsed, declaration.range)?.id === parsed.moduleScope,
-    );
-    if (declarations.length === 0) continue;
-    const owner = parsed.scopes.find((scope) => scope.id === parsed.moduleScope);
-    if (owner !== undefined) namedByFile.set(parsed.filePath, { owner, declarations });
-  }
-  if (namedByFile.size === 0) return;
+// Inheritance runs before ordinary namespace bindings are populated. Reuse
+// the pre-finalize lookup and its include order for dependent base names.
+function baseImports(
+  lookup: ReturnType<typeof createNamespaceLookup>,
+  visible: ReturnType<typeof createIncludeClosure>,
+) {
+  type Import = { at: Range; resolve: () => string | undefined };
+  const sources = new Map<string, Import[]>();
+  const add = (
+    file: string,
+    owner: Scope,
+    declaration: CppUsingDeclaration,
+    at: Range,
+    target?: string,
+  ) => {
+    const name = declaration.name;
+    if (!name) return;
+    const key = `${file}\0${lookup.namespacePath(owner)}\0${name}`;
+    const entries = sources.get(key) ?? [];
+    entries.push({
+      at,
+      resolve: () => {
+        if (target !== undefined) return target;
+        const result = resolveUsingMembers(declaration, owner, file, visible(file), lookup);
+        if (result?.members.has(name)) target = result.target;
+        return target;
+      },
+    });
+    sources.set(key, entries);
+  };
+  const importedAt = (file: string, path: string, name: string, before: Range) => {
+    let target: string | undefined;
+    for (const entry of sources.get(`${file}\0${path}\0${name}`) ?? []) {
+      if (compare(end(entry.at), before) > 0) continue;
+      const next = entry.resolve();
+      if (next === undefined || (target !== undefined && next !== target)) return null;
+      target = next;
+    }
+    return target;
+  };
+  return { add, importedAt };
+}
 
+interface NamedUsing {
+  readonly name: string;
+  readonly owner: Scope;
+  readonly declaration: CppUsingDeclaration;
+}
+
+function namedUsingsByFile(parsedFiles: readonly ParsedFile[]) {
+  const namedByFile = new Map<string, NamedUsing[]>();
+  for (const parsed of parsedFiles) {
+    const named: NamedUsing[] = [];
+    for (const declaration of usingDeclarations(parsed)) {
+      const name = declaration.name;
+      if (!name || declaration.alias !== undefined) continue;
+      const owner = owningScope(parsed, declaration.range);
+      if (owner?.kind === 'Module' || owner?.kind === 'Namespace')
+        named.push({ name, owner, declaration });
+    }
+    if (named.length) namedByFile.set(parsed.filePath, named);
+  }
+  return namedByFile;
+}
+
+type ResolveInclude = (
+  parsed: ParsedFile,
+  imported: ParsedImport,
+) => string | readonly string[] | null;
+
+function includeContext(parsedFiles: readonly ParsedFile[], resolveInclude: ResolveInclude) {
   const scopes = new Map(
     parsedFiles.flatMap((parsed) => parsed.scopes.map((scope) => [scope.id, scope] as const)),
   );
@@ -424,73 +473,103 @@ export function populateCppIncludedUsingClaims(
   const visibleFiles = createIncludeClosure((filePath) =>
     (includes.get(filePath) ?? []).map((edge) => edge.target),
   );
-  for (let index = 0; index < parsedFiles.length; index++) {
-    const parsed = parsedFiles[index];
-    const added: NameClaim[] = [];
-    const seen = new Set<string>();
-    for (const edge of includes.get(parsed.filePath) ?? []) {
-      for (const includedFile of visibleFiles(edge.target)) {
-        if (includedFile === parsed.filePath) continue;
-        const named = namedByFile.get(includedFile);
-        if (named === undefined) continue;
-        for (const declaration of named.declarations) {
-          const name = declaration.name!;
-          const resolved = resolveUsingMembers(
-            declaration,
-            named.owner,
-            includedFile,
-            visibleFiles(parsed.filePath),
-            namespaceLookup,
-          );
-          if ((resolved?.members.get(name)?.length ?? 0) > 0) continue;
-          const key = `${name}:${edge.range.startLine}:${edge.range.startCol}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          added.push({
-            name,
-            kind: 'blocked',
-            merge: true,
-            range: edge.range,
-            availableFrom: end(edge.range),
-            inactive: 'outer',
-          });
-        }
-      }
+  const imports = baseImports(namespaceLookup, visibleFiles);
+  return { namespaceLookup, includes, visibleFiles, imports };
+}
+
+function includedUsingClaims(
+  file: string,
+  namedByFile: ReadonlyMap<string, readonly NamedUsing[]>,
+  { includes, visibleFiles, namespaceLookup, imports }: ReturnType<typeof includeContext>,
+) {
+  const added: NameClaim[] = [];
+  const seen = new Set<string>();
+  function append({ name, owner, declaration }: NamedUsing, range: Range) {
+    const resolved = resolveUsingMembers(
+      declaration,
+      owner,
+      owner.filePath,
+      visibleFiles(file),
+      namespaceLookup,
+    );
+    if (resolved?.members.has(name)) {
+      imports.add(file, owner, declaration, range, resolved.target);
+      return;
     }
-    if (added.length === 0) continue;
-    const module = parsed.scopes.find((scope) => scope.id === parsed.moduleScope);
-    if (module === undefined) continue;
-    const claims = [...(module.nameClaims ?? [])];
-    // An inactive include claim must not erase earlier local declarations of
-    // the same name. Give those bindings their existing declaration evidence;
-    // the blocked include claim takes effect only at its later source position.
-    for (const name of new Set(added.map((claim) => claim.name))) {
-      for (const binding of module.bindings.get(name) ?? []) {
-        const range = binding.declarationRange;
-        if (
-          range === undefined ||
-          claims.some((claim) => claim.name === name && contains(claim.range, range))
-        )
-          continue;
-        claims.push({
-          name,
-          kind: 'binding',
-          merge: true,
-          range,
-          availableFrom: { startLine: range.startLine, startCol: range.startCol },
-          inactive: 'outer',
-        });
-      }
-    }
-    // Extraction snapshots are frozen and may also live in the parse cache.
-    // Replace only affected records before registries and ScopeTree are built.
-    parsedFiles[index] = {
-      ...parsed,
-      scopes: parsed.scopes.map((scope) =>
-        scope.id === parsed.moduleScope ? { ...scope, nameClaims: [...claims, ...added] } : scope,
-      ),
-    };
+    if (owner.kind !== 'Module') return;
+    const key = `${name}:${range.startLine}:${range.startCol}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    added.push({
+      name,
+      kind: 'blocked',
+      merge: true,
+      range,
+      availableFrom: end(range),
+      inactive: 'outer',
+    });
   }
+  for (const edge of includes.get(file) ?? []) {
+    for (const header of visibleFiles(edge.target)) {
+      if (header === file) continue;
+      for (const entry of namedByFile.get(header) ?? []) append(entry, edge.range);
+    }
+  }
+  return added;
+}
+
+function withIncludedClaims(parsed: ParsedFile, added: readonly NameClaim[]): ParsedFile {
+  if (added.length === 0) return parsed;
+  const module = parsed.scopes.find((scope) => scope.id === parsed.moduleScope);
+  if (module === undefined) return parsed;
+  const claims = [...(module.nameClaims ?? [])];
+  // An inactive include claim must not erase earlier local declarations of
+  // the same name. Give those bindings their existing declaration evidence;
+  // the blocked include claim takes effect only at its later source position.
+  for (const name of new Set(added.map((claim) => claim.name))) {
+    for (const binding of module.bindings.get(name) ?? []) {
+      const range = binding.declarationRange;
+      if (
+        range === undefined ||
+        claims.some((claim) => claim.name === name && contains(claim.range, range))
+      )
+        continue;
+      claims.push({
+        name,
+        kind: 'binding',
+        merge: true,
+        range,
+        availableFrom: { startLine: range.startLine, startCol: range.startCol },
+        inactive: 'outer',
+      });
+    }
+  }
+  // Extraction snapshots are frozen and may also live in the parse cache.
+  // Replace only affected records before registries and ScopeTree are built.
+  return {
+    ...parsed,
+    scopes: parsed.scopes.map((scope) =>
+      scope.id === parsed.moduleScope ? { ...scope, nameClaims: [...claims, ...added] } : scope,
+    ),
+  };
+}
+
+/** Preserve unresolved header declarations in the ordinary pre-finalize scope facts. */
+export function populateCppIncludedUsingClaims(
+  parsedFiles: ParsedFile[],
+  resolveInclude: ResolveInclude,
+) {
+  const namedByFile = namedUsingsByFile(parsedFiles);
+  if (namedByFile.size === 0) return;
+  const context = includeContext(parsedFiles, resolveInclude);
+  for (const [index, parsed] of parsedFiles.entries()) {
+    for (const { owner, declaration } of namedByFile.get(parsed.filePath) ?? []) {
+      context.imports.add(parsed.filePath, owner, declaration, declaration.range);
+    }
+    const claims = includedUsingClaims(parsed.filePath, namedByFile, context);
+    parsedFiles[index] = withIncludedClaims(parsed, claims);
+  }
+  return context.imports.importedAt;
 }
 
 interface NamespaceAliasTarget {

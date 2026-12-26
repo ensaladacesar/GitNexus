@@ -6,14 +6,20 @@ import {
 import type { LanguageProvider } from '../language-provider.js';
 
 export interface ClassNodeIndex {
-  /** First type declaration (DFS order) per bare name. */
+  /** First definition per bare name, falling back to the first declaration. */
   readonly byName: Map<string, SyntaxNode>;
-  /** First type declaration per provider-qualified name, with its DFS order. */
+  /** Same preference per provider-qualified name, with the selected node's DFS order. */
   readonly byQualified: Map<string, { readonly node: SyntaxNode; readonly order: number }>;
 }
 
 const CLASS_SPECIFIER_TYPES = new Set(['class_specifier', 'struct_specifier']);
 const classNodeIndexByTree = new WeakMap<object, ClassNodeIndex>();
+
+function preferOwner(previous: SyntaxNode | undefined, candidate: SyntaxNode): boolean {
+  return (
+    !previous || (!previous.childForFieldName('body') && !!candidate.childForFieldName('body'))
+  );
+}
 
 /**
  * Each provider's type declarations outside executable bodies, including inside
@@ -34,11 +40,12 @@ export function classNodeIndex(root: SyntaxNode, provider?: LanguageProvider): C
           ? child.childForFieldName('name')?.text
           : undefined;
       if (name) {
-        if (!index.byName.has(name)) index.byName.set(name, child);
+        if (preferOwner(index.byName.get(name), child)) index.byName.set(name, child);
         const qualified = extractor?.extractQualifiedName(child, name) ?? name;
-        if (!index.byQualified.has(qualified)) {
-          index.byQualified.set(qualified, { node: child, order: order++ });
+        if (preferOwner(index.byQualified.get(qualified)?.node, child)) {
+          index.byQualified.set(qualified, { node: child, order });
         }
+        order++;
       }
       if (
         !FUNCTION_NODE_TYPES.has(child.type) &&

@@ -59,6 +59,7 @@ import {
   cppAliasFieldOwner,
   cppAliasReceiverOwner,
   cppQualifiedMemberOwner,
+  cppUniqueUsingBase,
   cppAccessCaller,
   populateCppTypeAliasScopes,
   resolveCppAliasReceivers,
@@ -88,6 +89,7 @@ import { perFileSet } from '../../utils/per-file-set.js';
 import {
   clearCppUsingDeclarations,
   populateCppIncludedUsingClaims,
+  cppNamespaceName,
   populateCppUsingBindings,
   cppQualifiedTypeLookupSpelling,
 } from './using-bindings.js';
@@ -227,7 +229,7 @@ export const cppScopeResolver: ScopeResolver = {
     // resolveDefGraphId can map them to the namespace-qualified structure-phase
     // node (`NS.A.Inner`) instead of collapsing same-tail nested bases via the
     // simpleKey fallback. Does NOT change qualifiedName (resolution unaffected).
-    tagNamespacePrefixes(parsed);
+    tagNamespacePrefixes(parsed, { namespaceName: cppNamespaceName });
     // Resolve inline- and anonymous-namespace ranges (recorded at capture
     // time) to ScopeIds BEFORE `populateCppNonGloballyVisible` runs, so
     // both exemptions see the populated Sets.
@@ -253,9 +255,8 @@ export const cppScopeResolver: ScopeResolver = {
   populateWorkspaceReferences: (parsedFiles, context) => {
     // All owners are known. Refine relative base names before the shared
     // inheritance pass publishes EXTENDS and builds method dispatch.
-    populateCppDependentBases(parsedFiles);
     const allFilePaths = new Set(parsedFiles.map((parsed) => parsed.filePath));
-    populateCppIncludedUsingClaims(parsedFiles, (parsed, imported) =>
+    const imports = populateCppIncludedUsingClaims(parsedFiles, (parsed, imported) =>
       cppScopeResolver.resolveImportTarget(
         imported.targetRaw,
         parsed.filePath,
@@ -264,6 +265,7 @@ export const cppScopeResolver: ScopeResolver = {
         { parsedFiles, parsedImport: imported },
       ),
     );
+    populateCppDependentBases(parsedFiles, imports);
   },
 
   populateNamespaceSiblings: (parsedFiles, indexes) => {
@@ -410,7 +412,7 @@ export const cppScopeResolver: ScopeResolver = {
     const qualified = access ? cppQualifiedMemberOwner(owner, site, scopes, access) : undefined;
     if (explicit && !qualified) return { kind: 'unknown', candidateIds: [] };
     const base = qualified?.target ?? owner;
-    const member = resolveCppReceiverMember(base, name, site, scopes, model);
+    const member = resolveCppReceiverMember(base, name, site, scopes, model, cppUniqueUsingBase);
     if (!member && qualified) return { kind: 'unknown', candidateIds: [] };
     if (member?.kind !== 'resolved' || (!qualified && !member.foundIn)) return member;
     return cppCanAccessQualifiedMember(

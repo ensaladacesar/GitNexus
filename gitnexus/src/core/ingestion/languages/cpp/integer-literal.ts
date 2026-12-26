@@ -54,6 +54,21 @@ function implicitUnsignedInt(digits: string, value: bigint) {
   return digits.startsWith('0') && value > 0x7fffffffn && value <= 0xffffffffn;
 }
 
+function literalSuffix(literal: { digits: string; suffix: string }, value: bigint) {
+  const suffix = literal.suffix.toLowerCase().replace(/^(l{1,2}|z)u$/, 'u$1');
+  if (!suffix && implicitUnsignedInt(literal.digits, value)) return 'u';
+  // [lex.icon] A non-decimal LL tries unsigned long long next. This
+  // choice, including the width of unary minus, is the same on LP64 and LLP64.
+  if (
+    suffix === 'll' &&
+    literal.digits.startsWith('0') &&
+    value > 0x7fff_ffff_ffff_ffffn &&
+    value <= 0xffff_ffff_ffff_ffffn
+  )
+    return 'ull';
+  return suffix;
+}
+
 // A long can still have different widths. Preserve the radix category
 // if the type or the result of unary minus depends on that choice.
 function mayWrapBeforeConversion(digits: string, suffix: string, value: bigint) {
@@ -72,8 +87,7 @@ export function integerId(
   if (!literal) return nonIntegerId(text, deduced);
   const value = integerLiteralValue(literal.digits);
   if (value === undefined) return text;
-  let suffix = literal.suffix.toLowerCase().replace(/^(l{1,2}|z)u$/, 'u$1');
-  if (!suffix && implicitUnsignedInt(literal.digits, value)) suffix = 'u';
+  const suffix = literalSuffix(literal, value);
   const unsigned = suffix.startsWith('u');
   const negative = value !== 0n && text.startsWith('-');
   // Non-decimal forms share the same candidate types. Keep them distinct
@@ -103,6 +117,7 @@ function negateUnsigned(value: bigint, suffix: string, deduced: boolean) {
 }
 
 function nonIntegerId(text: string, deduced: boolean) {
+  if (!deduced && text.includes('\0')) return text.slice(0, text.indexOf('\0'));
   if (!deduced && text === 'true') return '1';
   if (!deduced && text === 'false') return '0';
   return characterId(text, deduced) ?? text;
@@ -111,6 +126,16 @@ function nonIntegerId(text: string, deduced: boolean) {
 // A value forwarded to template<auto> has the parameter's declared type,
 // even when the caller wrote a literal of a different type.
 const PARAMETER_SUFFIXES = {
+  // These parameter types have no integer-literal suffix. An internal
+  // tag survives forwarding to auto until the next integral conversion.
+  short: '\0short',
+  'unsigned short': '\0unsigned short',
+  'signed char': '\0signed char',
+  'unsigned char': '\0unsigned char',
+  wchar_t: '\0wchar_t',
+  char8_t: '\0char8_t',
+  char16_t: '\0char16_t',
+  char32_t: '\0char32_t',
   unsigned: 'u',
   long: 'l',
   'unsigned long': 'ul',
@@ -137,16 +162,21 @@ export function isCppParameterKind(kind: unknown): kind is CppParameterKind {
   );
 }
 
+const SIGNED_INTEGERS = ['value', 'long', 'long long'] as const;
+const UNSIGNED_INTEGERS = ['unsigned', 'unsigned long', 'unsigned long long'] as const;
+
 export function valueParameterKind(text: string | undefined): CppParameterKind {
   if (!text || text === 'int') return 'value';
-  if (text === 'auto' || text === 'bool' || text === 'char') return text;
+  if (isCppParameterKind(text) && text !== 'type') return text;
   const words = text.split(/\s+/);
-  if (!words.every((word) => ['signed', 'unsigned', 'long', 'int'].includes(word))) return 'value';
+  if (!words.every((word) => ['signed', 'unsigned', 'long', 'short', 'int', 'char'].includes(word)))
+    return 'value';
   const unsigned = words.includes('unsigned');
+  if (words.includes('short')) return unsigned ? 'unsigned short' : 'short';
+  if (words.includes('char')) return unsigned ? 'unsigned char' : 'signed char';
   const width = words.filter((word) => word === 'long').length;
-  if (width === 2) return unsigned ? 'unsigned long long' : 'long long';
-  if (width === 1) return unsigned ? 'unsigned long' : 'long';
-  return unsigned ? 'unsigned' : 'value';
+  const kinds = unsigned ? UNSIGNED_INTEGERS : SIGNED_INTEGERS;
+  return kinds[width] ?? 'value';
 }
 
 export function boundIntegerId(text: string, kind: CppParameterKind | undefined) {
@@ -165,7 +195,7 @@ export function boundIntegerId(text: string, kind: CppParameterKind | undefined)
 export function canonicalArrayExtent(text: string): string {
   if (text === 'true') return '1';
   if (text.startsWith("'")) return characterId(text, false) ?? text;
-  if (text.startsWith('-')) return integerId(text, false);
+  if (text.startsWith('-') || text.includes('\0')) return integerId(text, false);
   const literal = splitIntegerArgument(text);
   return (literal && integerLiteralValue(literal.digits)?.toString()) ?? text;
 }

@@ -69,6 +69,28 @@ struct Box {};
     expect(owner?.text).toContain('int b;');
   });
 
+  it('prefers a definition to an earlier declaration in both owner indexes', () => {
+    const tree = parser.parse(`
+      union U;
+      struct S;
+      class C;
+      union U { int value; int read() const; };
+      struct S {};
+      class C {};
+      union U;
+      int U::read() const { return value; }
+    `);
+    const index = classNodeIndex(tree.rootNode, cpp);
+    for (const name of ['U', 'S', 'C']) {
+      const node = index.byName.get(name);
+      expect(node?.childForFieldName('body')).toBeTruthy();
+      expect(index.byQualified.get(name)?.node.id).toBe(node?.id);
+    }
+    const definition = tree.rootNode.lastNamedChild;
+    if (!definition) throw new Error('Missing out-of-line method definition');
+    expect(findClassNodeByQualifiedName(definition, cpp)?.text).toContain('int value;');
+  });
+
   it('is built once per tree, so repeated lookups add no child scans', () => {
     const tree = parser.parse(`namespace N {\n${classes(200)}\n}\n`);
     const first = countingScans(tree.rootNode, () => classNodeIndex(tree.rootNode, cpp));

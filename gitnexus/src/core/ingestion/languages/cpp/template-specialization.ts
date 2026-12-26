@@ -18,7 +18,6 @@ import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { bindsTypeParameter } from '../../scope-resolution/scope/walkers.js';
 import {
-  boundIntegerId,
   canonicalArrayExtent,
   characterId,
   integerId,
@@ -130,7 +129,9 @@ export function parseCppTypeTerm(
   if (knownParamNames === 'source' && trimmed.startsWith('sizeof')) {
     const type = /^sizeof\s*\(([^()]*)\)$/.exec(trimmed)?.[1].trim();
     if (type && CPP_FUNDAMENTAL_POINTEE.test(type)) {
-      return { kind: 'named', name: `sizeof(${type})`, qualifier: '', cv: EMPTY_CV };
+      const words = type.replace(/\s+/g, ' ');
+      const canonical = FUNDAMENTAL_ALIASES[words] ?? words;
+      return { kind: 'named', name: `sizeof(${canonical})`, qualifier: '', cv: EMPTY_CV };
     }
   }
   if (
@@ -878,7 +879,9 @@ function specializationArguments(args: readonly string[], kinds: ParameterKinds)
   if (!kinds?.some((kind) => kind !== 'type' && kind !== 'auto')) return args;
   return args.map((raw, i) => {
     const kind = kinds[i];
-    return kind && kind !== 'type' && kind !== 'auto' ? boundIntegerId(raw.trim(), kind) : raw;
+    // Both sides have the same declared parameter type here. Compare
+    // values directly, including types without a C++ literal suffix.
+    return kind && kind !== 'type' && kind !== 'auto' ? integerId(raw.trim(), false) : raw;
   });
 }
 

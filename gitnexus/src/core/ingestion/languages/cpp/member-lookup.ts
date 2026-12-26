@@ -71,12 +71,15 @@ interface CapturedMemberUsing {
   readonly childQualifiedName?: string;
   readonly baseName: string;
   readonly baseQualifiedName?: string;
+  readonly templateArguments?: string;
   readonly memberName: string;
   readonly visibility?: 'private' | 'protected';
 }
 
 interface ResolvedMemberUsing {
   readonly baseDefId: string;
+  readonly templateArguments?: string;
+  readonly unique?: boolean;
   readonly memberName: string;
   readonly visibility?: 'private' | 'protected';
 }
@@ -188,6 +191,7 @@ let directParentsByDefId = new Map<string, readonly string[]>();
 let virtualEdges = new Set<string>();
 let ancestorsByDefId = new Map<string, ReadonlySet<string>>();
 let memberUsingsByDefId = new Map<string, readonly ResolvedMemberUsing[]>();
+const templateUsingNames = new Set<string>();
 let inheritedLookupCache = new Map<string, CachedInheritedLookup>();
 const possibleBaseNames = new Map<string, Set<string>>();
 const conversionClassIds = new Map<string, string>();
@@ -301,7 +305,7 @@ interface BasePath {
 }
 
 interface TemplatePath {
-  readonly wanted: ArgumentList;
+  readonly wanted?: ArgumentList;
   readonly initial?: ArgumentList;
   readonly scopes: ScopeResolutionIndexes;
   readonly argumentsOf: ReturnType<typeof templateArgumentKeys>;
@@ -315,23 +319,27 @@ function inspectBasePaths(
   access: CppAccessContext | undefined,
   object: string | undefined,
   template?: TemplatePath,
-): BaseAccess | undefined {
+): (BaseAccess & { readonly args?: ArgumentList }) | undefined {
   const pending: BasePath[] = [
     { id: derived, subobject: derived, accessible: true, args: template?.initial },
   ];
   const subobjects = new Set<string>();
   let accessible = false;
+  let matched: ArgumentList | undefined;
   let visits = 0;
   for (let current = pending.pop(); current; current = pending.pop()) {
     if (++visits > MAX_INHERITANCE_VISITS) return;
     if (current.id !== target) {
       if (!enqueueParents(current)) return;
-    } else if (!template || sameTemplateArguments(template.wanted, current.args)) {
+    } else if (!template?.wanted || sameTemplateArguments(template.wanted, current.args)) {
       subobjects.add(current.subobject);
       accessible ||= current.accessible;
+      matched = current.args;
     }
   }
-  return subobjects.size ? { accessible, unique: subobjects.size === 1 } : undefined;
+  if (!subobjects.size) return;
+  const unique = subobjects.size === 1;
+  return unique && matched ? { accessible, unique, args: matched } : { accessible, unique };
 
   function enqueueParents(current: BasePath): boolean {
     const parents = conversionParents.get(current.id);
@@ -454,9 +462,11 @@ function receiverTemplateArguments(
   return shape?.name === receiver.nodeId ? shape.args : undefined;
 }
 
-interface QualifiedBaseTemplate {
+export interface QualifiedBaseTemplate {
   readonly target: SymbolDefinition;
   readonly qualifier: string;
+  /** A using-declaration binds arguments in the introducing class. */
+  readonly declaring?: SymbolDefinition;
   readonly candidates?: readonly SymbolDefinition[];
   readonly applied?: BoundTemplate;
 }
@@ -466,18 +476,42 @@ export function cppTemplateParameterKind(owner: SymbolDefinition, i: number) {
   return at ? cppTypeNameAt(owner.filePath, at)?.parameterKinds?.[i] : undefined;
 }
 
+// Bind a using-declaration in its own specialization. A receiver can
+// inherit Adapter<int>, which in turn introduces Source<T>::read.
+function introducedArguments(
+  receiver: SymbolDefinition,
+  declaring: SymbolDefinition,
+  target: SymbolDefinition,
+  written: string | undefined,
+  path: TemplatePath,
+) {
+  let initial = path.initial;
+  if (declaring.nodeId !== receiver.nodeId && declaring.typeParameters?.length) {
+    const parent = inspectBasePaths(receiver.nodeId, declaring.nodeId, undefined, undefined, path);
+    if (!parent?.unique) return;
+    initial = parent.args;
+  }
+  if (written) return path.argumentsOf(target, written, declaring, initial);
+  // using Via::read can introduce a method inherited from Base<int>.
+  const parent = inspectBasePaths(declaring.nodeId, target.nodeId, undefined, undefined, {
+    ...path,
+    initial,
+  });
+  return parent?.unique ? parent.args : undefined;
+}
+
 /** Keep the access result for the matched specialization. The primary
  * class alone cannot distinguish Base<int> from Base<float>. */
 export function cppMatchesClassTemplate(
   receiver: SymbolDefinition,
-  { target, qualifier, candidates, applied }: QualifiedBaseTemplate,
+  { target, qualifier, declaring, candidates, applied }: QualifiedBaseTemplate,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   resolve: ResolveArgument,
   access: CppAccessContext,
 ): (BaseAccess & { readonly selected?: SymbolDefinition }) | undefined {
   const written = applied ? undefined : templateArgumentsOf(qualifier);
-  if ((!written && !applied) || !target.typeParameters?.length) return;
+  if ((!written && !applied && !declaring) || !target.typeParameters?.length) return;
   // The ordinary access cache suffices for a single, fixed direct base.
   const parents = conversionParents.get(receiver.nodeId);
   if (
@@ -493,14 +527,15 @@ export function cppMatchesClassTemplate(
     applied?.shapes ?? (candidates || receiver.typeParameters?.length ? new Map() : undefined);
   const argumentsOf =
     applied?.argumentsOf ?? templateArgumentKeys(scopes, resolve, cppTemplateParameterKind, shapes);
-  const wanted = applied?.wanted ?? argumentsOf(target, written);
-  if (!wanted || wanted.includes(undefined)) return;
   const initial = receiverTemplateArguments(receiver, site, scopes, resolve, argumentsOf, shapes);
+  const pathArgs = { initial, scopes, argumentsOf };
+  const wanted = declaring
+    ? introducedArguments(receiver, declaring, target, written, pathArgs)
+    : (applied?.wanted ?? argumentsOf(target, written));
+  if (!wanted || wanted.includes(undefined)) return;
   const path = inspectBasePaths(receiver.nodeId, target.nodeId, access, undefined, {
+    ...pathArgs,
     wanted,
-    initial,
-    scopes,
-    argumentsOf,
   });
   if (!path || !candidates || !shapes) return path;
   const selected = specializedBase(target, candidates, wanted, argumentsOf, shapes);
@@ -599,6 +634,7 @@ export function clearCppMemberLookupState(): void {
   conversionParents.clear();
   accessibleBaseCache.clear();
   memberUsingsByDefId = new Map();
+  templateUsingNames.clear();
   inheritedLookupCache = new Map();
   unaddressableMemberDefs.clear();
 }
@@ -897,6 +933,7 @@ export function applyCppMemberLookupSideChannel(
     usings.every(
       (item) =>
         hasBaseNames(item) &&
+        (item.templateArguments === undefined || typeof item.templateArguments === 'string') &&
         typeof item.memberName === 'string' &&
         (item.visibility === undefined ||
           item.visibility === 'private' ||
@@ -1061,12 +1098,20 @@ function ambiguousDependentReceiver(
   return conversionClassIds.get(name) === '' && cppUnresolvedQualifiedBase(owner, name, foundIn);
 }
 
+type UniqueUsingBase = (
+  receiver: SymbolDefinition,
+  base: QualifiedBaseTemplate,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) => ReturnType<typeof cppMatchesClassTemplate>;
+
 export function resolveCppReceiverMember(
   ownerDef: SymbolDefinition,
   memberName: string,
   callsite: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   model: SemanticModel,
+  uniqueUsingBase: UniqueUsingBase,
 ): CppMemberSelection | undefined {
   if (callsite.kind !== 'call') return undefined;
   const receiver = cppCallObject(
@@ -1080,7 +1125,10 @@ export function resolveCppReceiverMember(
     if (own.length) return chooseOverload(uniqueDefinitions(own), callsite, receiver);
   }
 
-  const lookup = inheritedLookupSet(ownerDef.nodeId, memberName, model);
+  const walk = templateUsingNames.has(memberName)
+    ? introducedTemplate(ownerDef, callsite, scopes, uniqueUsingBase)
+    : undefined;
+  const lookup = inheritedLookupSet(ownerDef.nodeId, memberName, model, walk);
   if (lookup.kind === 'none') return undefined;
   if (lookup.kind === 'ambiguous') return lookup;
   // For this->f() in a template, a same-named base in another namespace
@@ -1093,12 +1141,96 @@ export function resolveCppReceiverMember(
   const foundIn = lookup.foundIn;
   if (!method.ownerId || method.ownerId === foundIn) return { ...result, foundIn };
 
-  // A using-declaration changes access but cannot choose an object from
-  // repeated bases. Only the selected overload requires this check.
-  const object = cppMethodObject(method);
-  if (object && !object.isStatic && !baseAccess(ownerDef.nodeId, method.ownerId).unique)
+  const entry = introducedAccess(foundIn, memberName, method, model, walk);
+  if (
+    entry === null ||
+    !hasUniqueMethodObject(entry, method, ownerDef, callsite, scopes, uniqueUsingBase)
+  )
     return { kind: 'ambiguous', candidateIds: [method.nodeId] };
-  return { ...result, foundIn, usingAccess: introducedAccess(foundIn, memberName, method, model) };
+  return { ...result, foundIn, usingAccess: entry?.visibility ?? 'public' };
+}
+
+function hasUniqueMethodObject(
+  entry: ResolvedMemberUsing | undefined,
+  method: SymbolDefinition,
+  receiver: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  select: UniqueUsingBase,
+) {
+  const object = cppMethodObject(method);
+  if (!object || object.isStatic || !method.ownerId) return true;
+  if (entry?.baseDefId === method.ownerId && entry.unique !== undefined) return entry.unique;
+  return (
+    baseAccess(receiver.nodeId, method.ownerId).unique ||
+    viaIntermediate(entry, method.ownerId, receiver, site, scopes, select)
+  );
+}
+
+function viaIntermediate(
+  entry: ResolvedMemberUsing | undefined,
+  owner: string,
+  receiver: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  select: UniqueUsingBase,
+) {
+  if (!entry || entry.baseDefId === owner) return false;
+  const target = scopes.defs.get(owner);
+  const declaring = scopes.defs.get(entry.baseDefId);
+  if (!target?.typeParameters?.length || !declaring) return false;
+  const match = select(receiver, { target, declaring, qualifier: '' }, site, scopes);
+  return match?.unique && (!match.selected || match.selected.nodeId === owner);
+}
+
+// A method set that depends on receiver arguments must never enter the
+// class-only cache. Reuse it within this lookup, including the access check.
+function introducedTemplate(
+  receiver: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  select: UniqueUsingBase,
+): MethodLookupWalk {
+  let bindings: Map<ResolvedMemberUsing, ResolvedMemberUsing> | undefined;
+  return {
+    active: new Set(),
+    remaining: MAX_INHERITANCE_VISITS,
+    truncated: false,
+    bind(owner, entry) {
+      if (!entry.templateArguments) return entry;
+      // An unrelated class can introduce the same name. Switch to a
+      // per-call cache only when this lookup actually uses template arguments.
+      this.cache ??= new Map();
+      bindings ??= new Map();
+      const bound = bindings.get(entry);
+      if (bound) return bound;
+      const target = scopes.defs.get(entry.baseDefId);
+      const declaring = scopes.defs.get(owner);
+      if (!target || !declaring) return;
+      const base = { target, declaring, qualifier: entry.templateArguments };
+      const match = select(receiver, base, site, scopes);
+      if (!match) return;
+      const result = {
+        ...entry,
+        baseDefId: match.selected?.nodeId ?? target.nodeId,
+        unique: match.unique,
+      };
+      bindings.set(entry, result);
+      return result;
+    },
+  };
+}
+
+function introducedLookup(
+  owner: string,
+  entry: ResolvedMemberUsing,
+  model: SemanticModel,
+  walk?: MethodLookupWalk,
+) {
+  const using = walk?.bind ? walk.bind(owner, entry) : entry;
+  if (!using) return;
+  const lookup = inheritedLookupSet(using.baseDefId, using.memberName, model, walk);
+  return { using, lookup };
 }
 
 function introducedAccess(
@@ -1106,14 +1238,21 @@ function introducedAccess(
   memberName: string,
   method: SymbolDefinition,
   model: SemanticModel,
+  walk?: MethodLookupWalk,
 ) {
+  let match: ResolvedMemberUsing | undefined;
   for (const entry of memberUsingsByDefId.get(foundIn) ?? []) {
-    if (!entry.visibility || entry.memberName !== memberName) continue;
-    const base = inheritedLookupSet(entry.baseDefId, memberName, model);
-    if (base.kind === 'candidates' && base.definitions.some((def) => def.nodeId === method.nodeId))
-      return entry.visibility;
+    if (entry.memberName !== memberName) continue;
+    const base = introducedLookup(foundIn, entry, model, walk);
+    if (
+      base?.lookup.kind !== 'candidates' ||
+      !base.lookup.definitions.some((def) => def.nodeId === method.nodeId)
+    )
+      continue;
+    if (match) return null;
+    match = base.using;
   }
-  return 'public';
+  return match;
 }
 
 interface MemberOccurrence {
@@ -1218,6 +1357,8 @@ export function cppInheritedTypeDeclarations(
 
 interface MethodLookupWalk {
   readonly active: Set<string>;
+  cache?: Map<string, CachedInheritedLookup>;
+  readonly bind?: (owner: string, entry: ResolvedMemberUsing) => ResolvedMemberUsing | undefined;
   remaining: number;
   truncated: boolean;
   conflict?: Extract<CachedInheritedLookup, { kind: 'ambiguous' }>;
@@ -1230,7 +1371,7 @@ function inheritedLookupSet(
   walk?: MethodLookupWalk,
 ): CachedInheritedLookup {
   const cacheKey = `${ownerDefId}\0${memberName}`;
-  const cached = inheritedLookupCache.get(cacheKey);
+  const cached = (walk?.cache ?? inheritedLookupCache).get(cacheKey);
   if (cached !== undefined) return cached;
 
   const state: MethodLookupWalk = walk ?? {
@@ -1251,7 +1392,8 @@ function inheritedLookupSet(
   if (state.conflict) return state.conflict;
   if (state.truncated) return ambiguousLookup(occurrences);
   const result = classifyOccurrences(occurrences);
-  inheritedLookupCache.set(cacheKey, result);
+  // A nested using-declaration may have made the whole result receiver-specific.
+  (state.cache ?? inheritedLookupCache).set(cacheKey, result);
   return result;
 }
 
@@ -1303,15 +1445,17 @@ function introducedDefinitions(
     if (entry.memberName !== memberName) continue;
     // Qualified lookup in the nominated base can itself follow another
     // using-declaration. Share the visit budget across the complete lookup.
-    const lookup = inheritedLookupSet(entry.baseDefId, memberName, model, state);
+    const lookup = introducedLookup(ownerDefId, entry, model, state)?.lookup ?? {
+      kind: 'ambiguous' as const,
+      candidateIds: [],
+    };
     if (lookup.kind === 'ambiguous') {
       state.conflict = lookup;
       break;
     }
-    if (lookup.kind === 'candidates') {
-      for (const method of lookup.definitions) {
-        if (!own.some((local) => hidesIntroducedMethod(local, method))) definitions.push(method);
-      }
+    if (lookup.kind !== 'candidates') continue;
+    for (const method of lookup.definitions) {
+      if (!own.some((local) => hidesIntroducedMethod(local, method))) definitions.push(method);
     }
   }
   return uniqueDefinitions(definitions);
@@ -1603,6 +1747,7 @@ function attachHierarchyAccess(
   const exactHosts = new Map<string, SymbolDefinition[]>();
   const nextVirtualEdges = new Set<string>();
   const nextUsings = new Map<string, ResolvedMemberUsing[]>();
+  templateUsingNames.clear();
 
   function addBase(child: SymbolDefinition, edge: CapturedBaseEdge) {
     const parent = findCapturedParent(
@@ -1627,6 +1772,7 @@ function attachHierarchyAccess(
   function addUsing(child: SymbolDefinition, using: CapturedMemberUsing) {
     const entry = resolveMemberUsing(child, using, defById);
     if (!entry) return;
+    if (entry.templateArguments) templateUsingNames.add(entry.memberName);
     const bucket = nextUsings.get(child.nodeId);
     if (bucket === undefined) nextUsings.set(child.nodeId, [entry]);
     else bucket.push(entry);
@@ -1689,7 +1835,12 @@ function resolveMemberUsing(
   if (constructor) {
     for (const name of conversionSpellings(child)) inheritedConstructorOwners.add(name);
   }
-  return { baseDefId: base.nodeId, memberName: using.memberName, visibility: using.visibility };
+  return {
+    baseDefId: base.nodeId,
+    templateArguments: using.templateArguments,
+    memberName: using.memberName,
+    visibility: using.visibility,
+  };
 }
 
 /** Qualified names of methods whose trailing ref/volatile qualifiers a graph ID can omit. */
@@ -1827,8 +1978,10 @@ function parseMemberUsing(
   const baseQualifiedName = baseParts.join('.');
   if (baseName === '' || memberName === '') return undefined;
   const visibility = extractCppVisibility(node);
+  const templateArguments = templateArgumentsOf(parts.at(-2) ?? '');
   return {
     ...baseNames(childName, childQualifiedName, baseName, baseQualifiedName),
+    ...(templateArguments && { templateArguments }),
     memberName,
     ...(visibility === 'private' || visibility === 'protected' ? { visibility } : {}),
   };

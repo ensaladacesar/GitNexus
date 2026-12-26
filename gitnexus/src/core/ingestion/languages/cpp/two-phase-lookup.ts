@@ -31,6 +31,9 @@
 import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findEnclosingClassDef } from '../../scope-resolution/scope/walkers.js';
+import type { populateCppIncludedUsingClaims } from './using-bindings.js';
+
+type BaseImports = ReturnType<typeof populateCppIncludedUsingClaims>;
 
 /**
  * Capture-time record: for each template class declaration in a file,
@@ -169,6 +172,7 @@ interface ClassEntry {
   readonly nodeId: string;
   readonly nsPrefix: string;
   readonly lookupScope?: ScopeId;
+  readonly imported?: true;
 }
 
 // Most names identify only one definition. Build the per-namespace
@@ -180,25 +184,41 @@ function classAtPath(candidates: ClassGroup, path: string) {
   return candidates.nsPrefix === path ? candidates : undefined;
 }
 
+function importedClass(candidates: ClassGroup, path: string | null, direct?: ClassEntry | null) {
+  if (path === null) return;
+  const selected = classAtPath(candidates, path);
+  if (!selected || (direct !== undefined && direct !== selected)) return;
+  return { ...selected, imported: true as const };
+}
+
+function relativePath(prefix: string, written: string) {
+  if (!written) return prefix;
+  return prefix ? prefix + '.' + written : written;
+}
+
 function dependentBaseMatch(
   candidates: ClassGroup,
   owner: string,
   qualifier: string,
+  importedAt?: (path: string) => string | null | undefined,
 ): ClassEntry | undefined {
-  if (!qualifier && !(candidates instanceof Map)) return candidates;
-  const absolute = qualifier.startsWith('::');
-  const written = (absolute ? qualifier.slice(2) : qualifier).replaceAll('::', '.');
+  const single = !qualifier && !(candidates instanceof Map) ? candidates : undefined;
+  if (single && !importedAt) return single;
+  const written = qualifier.replace(/^::/, '').replaceAll('::', '.');
   // Try the complete path relative to each enclosing namespace. A
   // leading :: bypasses all of them, including namesakes in the class.
-  let prefix = absolute ? '' : owner;
+  let prefix = qualifier.startsWith('::') ? '' : owner;
   for (;;) {
-    const path = prefix && written ? prefix + '.' + written : prefix || written;
+    const path = relativePath(prefix, written);
     const exact = classAtPath(candidates, path);
+    const imported = !qualifier ? importedAt?.(path) : undefined;
+    if (imported !== undefined) return importedClass(candidates, imported, exact);
     if (exact !== undefined) return exact ?? undefined;
-    if (!prefix) return;
-    const dot = prefix.lastIndexOf('.');
-    prefix = dot < 0 ? '' : prefix.slice(0, dot);
+    if (!prefix) break;
+    // substring clamps a missing separator to zero (the global namespace).
+    prefix = prefix.substring(0, prefix.lastIndexOf('.'));
   }
+  return single;
 }
 
 function dependentClassEntry(def: SymbolDefinition, parent: ScopeId | null) {
@@ -214,7 +234,7 @@ function dependentClassEntry(def: SymbolDefinition, parent: ScopeId | null) {
   const enclosing = lastDot >= 0 ? qn.slice(0, lastDot) : '';
   const ns = def.namespacePrefix ?? '';
   const nsPrefix = ns && enclosing ? ns + '.' + enclosing : ns || enclosing;
-  const lookupScope = enclosing && ns && parent ? parent : undefined;
+  const lookupScope = ns && parent ? parent : undefined;
   return {
     nodeId: def.nodeId,
     nsPrefix,
@@ -238,7 +258,7 @@ function classEntriesById(parsedFiles: readonly ParsedFile[]) {
   return entryByNodeId;
 }
 
-function indexDependentClasses(parsedFiles: readonly ParsedFile[]) {
+function indexDependentClasses(parsedFiles: readonly ParsedFile[], imports: BaseImports) {
   const classesBySimpleName = new Map<string, ClassGroup>();
   const entryByNodeId = classEntriesById(parsedFiles);
   for (const entry of entryByNodeId.values()) {
@@ -254,7 +274,12 @@ function indexDependentClasses(parsedFiles: readonly ParsedFile[]) {
     group.set(entry.nsPrefix, group.has(entry.nsPrefix) ? null : entry);
     classesBySimpleName.set(entry.simple, group);
   }
-  return { classesBySimpleName, entryByNodeId };
+  return { classesBySimpleName, entryByNodeId, imports };
+}
+
+function baseReferenceKey(name: string, qualifier: string, group: ClassGroup, entry: ClassEntry) {
+  if (entry.imported) return name;
+  if (qualifier && qualifier !== '::' && group instanceof Map) return qualifier + '::' + name;
 }
 
 function resolveDependentBases(
@@ -262,6 +287,7 @@ function resolveDependentBases(
   recorded: ReadonlyMap<string, Set<string>> | undefined,
   classes: ReadonlyMap<string, ClassGroup>,
   bases: Set<string>,
+  importedAt?: (path: string, name: string) => string | null | undefined,
 ) {
   if (!recorded) return;
   let qualified: Map<string, ClassEntry> | undefined;
@@ -269,12 +295,18 @@ function resolveDependentBases(
     const candidates = classes.get(baseName);
     if (!candidates) continue;
     for (const qualifier of qualifiers) {
-      const match = dependentBaseMatch(candidates, owner.nsPrefix, qualifier);
+      const match = dependentBaseMatch(
+        candidates,
+        owner.nsPrefix,
+        qualifier,
+        importedAt && ((path) => importedAt(path, baseName)),
+      );
       if (!match) continue;
       bases.add(match.nodeId);
-      if (!qualifier || qualifier === '::' || !(candidates instanceof Map)) continue;
+      const key = baseReferenceKey(baseName, qualifier, candidates, match);
+      if (!key) continue;
       qualified ??= new Map();
-      qualified.set(qualifier + '::' + baseName, match);
+      qualified.set(key, match);
     }
   }
   return qualified;
@@ -293,7 +325,7 @@ function dependentOwnerEntry(
 
 function bindDependentOwners(
   { filePath, scopes }: ParsedFile,
-  { classesBySimpleName, entryByNodeId }: ReturnType<typeof indexDependentClasses>,
+  { classesBySimpleName, entryByNodeId, imports }: ReturnType<typeof indexDependentClasses>,
 ) {
   const perFile = dependentBasesByFile.get(filePath);
   const packs = dependentPackBaseClassesByFile.get(filePath);
@@ -309,7 +341,13 @@ function bindDependentOwners(
     if (!owner) continue;
     const bases = new Set<string>(pack ? ['*pack-expansion*'] : undefined);
     dependentBaseNodeIds.set(owner.nodeId, bases);
-    const replacements = resolveDependentBases(owner, recorded, classesBySimpleName, bases);
+    const replacements = resolveDependentBases(
+      owner,
+      recorded,
+      classesBySimpleName,
+      bases,
+      imports && ((path, name) => imports(filePath, path, name, scope.range)),
+    );
     if (replacements) {
       paths ??= new Map();
       paths.set(scope.id, replacements);
@@ -320,18 +358,18 @@ function bindDependentOwners(
 
 /** Keep inheritance and two-phase lookup on the same declaration.
  * Replace only affected sites so cached extraction results stay reusable. */
-export function populateCppDependentBases(parsedFiles: ParsedFile[]): void {
+export function populateCppDependentBases(parsedFiles: ParsedFile[], imports?: BaseImports): void {
   if (dependentBasesByFile.size === 0 && dependentPackBaseClassesByFile.size === 0) return;
 
-  const index = indexDependentClasses(parsedFiles);
+  const index = indexDependentClasses(parsedFiles, imports);
   for (const [i, file] of parsedFiles.entries()) {
     const paths = bindDependentOwners(file, index);
     if (!paths) continue;
     const referenceSites = file.referenceSites.map((site) => {
-      if (site.kind !== 'inherits' || !site.rawQualifiedName) return site;
-      const match = paths.get(site.inScope)?.get(site.rawQualifiedName);
+      if (site.kind !== 'inherits') return site;
+      const match = paths.get(site.inScope)?.get(site.rawQualifiedName ?? site.name);
       if (!match) return site;
-      // A nested base is bound in its enclosing class scope. Preserve
+      // Bind an imported or nested base in its declaration scope. Preserve
       // the derived class as the structural owner of the EXTENDS edge.
       const rawQualifiedName = '::' + match.nsPrefix.replaceAll('.', '::') + '::' + site.name;
       return { ...site, rawQualifiedName, lookupScope: match.lookupScope ?? site.lookupScope };

@@ -82,6 +82,12 @@
     "edges": 61
   },
   {
+    "project": "cpp-template-introductions",
+    "families": ["read"],
+    "sites": 46,
+    "edges": 46
+  },
+  {
     "project": "cpp-template-selection",
     "families": ["read"],
     "sites": 29,

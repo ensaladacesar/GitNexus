@@ -51,6 +51,7 @@ import {
   bindCppClassFriends,
   type CppAccessContext,
   type BaseAccess,
+  type QualifiedBaseTemplate,
   cppCanNameInheritedAlias,
   cppHasQualifiedFriends,
   cppHasMemberFriends,
@@ -1721,6 +1722,29 @@ function qualifiedMemberPath(site: ReferenceSite) {
   // argument may be literal data, so preserve the argument spelling.
   const written = name.slice(0, member).trim();
   return written.includes('<') ? written : normalizeSeparators(written);
+}
+
+/** Select the specialization before looking up the introduced overloads.
+ * The using-declaration itself controls the resulting access level. */
+export function cppUniqueUsingBase(
+  receiver: SymbolDefinition,
+  base: QualifiedBaseTemplate,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  const index = byPass.get(scopes);
+  const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  if (!index || !file) return;
+  const candidates = visibleSpecializations(base.target, file, site.atRange, index);
+  if (candidates === null) return;
+  return cppMatchesClassTemplate(
+    receiver,
+    { ...base, candidates },
+    site,
+    scopes,
+    (name, origin, role) => templateArgumentName(name, origin, site, index, role),
+    cppAccessCaller(site.inScope, scopes),
+  );
 }
 
 /** In object.Alias::f(), look up Alias in the object's class before the
