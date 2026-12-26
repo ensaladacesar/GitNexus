@@ -45,7 +45,7 @@ function parseList(list: string): readonly Term[] | null {
   for (const end of parameterDelimiters(list, start)) {
     const text = list.slice(start, end).trim();
     if (!text) return null;
-    const term = parseCppTypeTerm(text) ?? constantTerm(text);
+    const term = parseCppTypeTerm(text, 'source') ?? constantTerm(text);
     if (!term) return null;
     terms.push(term);
     if (list[end] === '>') return end === list.length - 1 ? terms : null;

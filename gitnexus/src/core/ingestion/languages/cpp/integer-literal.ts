@@ -45,7 +45,17 @@ export function characterId(text: string, deduced: boolean): string | undefined 
   if (!escape) return;
   const value = escape[1] ? Number.parseInt(escape[1], 16) : Number.parseInt(escape[2], 8);
   if (value > 127) return;
-  return deduced ? "'\\x" + value.toString(16) + "'" : String(value);
+  return deduced ? String.raw`'\x${value.toString(16)}'` : String(value);
+}
+
+// [lex.icon] Hexadecimal, octal and binary have the same candidate types.
+// An unsuffixed operand can select unsigned int before trying signed long.
+// Without a target data model, an intervening unary minus may wrap.
+function mayWrapBeforeConversion(digits: string, suffix: string, value: bigint) {
+  if (digits[0] !== '0') return false;
+  if (suffix === 'll') return value > 0x7fff_ffff_ffff_ffffn;
+  if (suffix === 'l') return value > 0x7fff_ffffn;
+  return value > 0x7fffn;
 }
 
 // Keep the literal type for a deduced parameter. Large literals without
@@ -55,22 +65,31 @@ export function integerId(
   deduced: boolean,
   literal = splitIntegerArgument(text),
 ): string {
-  if (!deduced && text === 'true') return '1';
-  if (!deduced && text === 'false') return '0';
-  if (!literal) return characterId(text, deduced) ?? text;
+  if (!literal) return nonIntegerId(text, deduced);
   const suffix = literal.suffix.toLowerCase().replace(/^(l{1,2}|z)u$/, 'u$1');
   const unsigned = suffix.startsWith('u');
   const value = integerLiteralValue(literal.digits);
-  if (value === undefined || (deduced && !unsigned && value > 0x7fffffffn)) return text;
+  if (value === undefined) return text;
   const negative = value !== 0n && text.startsWith('-');
+  if (negative && !unsigned && mayWrapBeforeConversion(literal.digits, suffix, value)) {
+    return '-0x' + value.toString(16) + suffix;
+  }
+  if (deduced && !unsigned && value > 0x7fffffffn) return text;
   // Unary minus wraps at the width of the unsigned operand. Preserve
   // that width instead of assuming a particular data model.
   return (negative ? '-' : '') + value + (deduced || (negative && unsigned) ? suffix : '');
 }
 
+function nonIntegerId(text: string, deduced: boolean) {
+  if (!deduced && text === 'true') return '1';
+  if (!deduced && text === 'false') return '0';
+  return characterId(text, deduced) ?? text;
+}
+
 /** Equivalent literal extents denote one array type in declarations and calls. */
 export function canonicalArrayExtent(text: string): string {
   if (text === 'true') return '1';
+  if (text.startsWith("'")) return characterId(text, false) ?? text;
   if (text.startsWith('-')) return text;
   const literal = splitIntegerArgument(text);
   return (literal && integerLiteralValue(literal.digits)?.toString()) ?? text;

@@ -1048,6 +1048,50 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const identityErrors = useFixture('cpp-template-identity-errors', {
+    'main.cpp': `
+      template<class T> struct Base { void run(); };
+      struct constint {};
+      struct volatileint {};
+      struct intconst {};
+      struct Named : Base<constint> {};
+      struct Qualified : Base<const int> {};
+      struct Suffix : Base<intconst> {};
+      struct Dynamic : Base<volatileint> {};
+      void wrongName(Named& v) { v.Base<const int>::run(); }
+      void wrongType(Qualified& v) { v.Base<constint>::run(); }
+      void wrongSuffix(Suffix& v) { v.Base<int const>::run(); }
+      void wrongVolatile(Dynamic& v) { v.Base<volatile int>::run(); }
+      template<class T> struct Wrap {};
+      struct Nested : Base<Wrap<constint>> {};
+      void wrongNested(Nested& v) { v.Base<Wrap<const int>>::run(); }
+
+      template<long long N> struct Code { void run(); };
+      struct Negative : Code<-4294967295LL> {};
+      void unsignedHex(Negative& v) { v.Code<-0xffffffff>::run(); }
+      void unsignedOctal(Negative& v) { v.Code<-037777777777>::run(); }
+      void unsignedBinary(Negative& v) { v.Code<-0b11111111111111111111111111111111>::run(); }
+      void explicitWide(Negative& v) { v.Code<-0xffffffffu>::run(); }
+
+      struct Widget { void run(); };
+      using A = Widget;
+      void forbiddenConst(A const* p) { p->run(); }
+      void forbiddenVolatile(A volatile* p) { p->run(); }
+      void forbiddenBoth(A const volatile* p) { p->run(); }
+
+      namespace host {
+          struct F;
+          namespace detail {
+              class Safe { friend class F; void run(); };
+              struct F;
+          }
+          struct F {
+              void namesake(detail::Safe& v) { v.run(); }
+          };
+      }
+    `,
+  });
+
   const impl = 'Method:main.cpp:Impl.run#0';
   const api = 'Method:main.cpp:api.Impl.run#0';
   const header = 'Method:api.h:api.Impl.run#0';
@@ -1257,6 +1301,19 @@ describe('C++ type-alias qualified calls', () => {
     ['partial', specializationErrors, []],
     ['external', specializationErrors, []],
     ['incompleteSpecialization', specializationErrors, []],
+    ['wrongName', identityErrors, []],
+    ['wrongType', identityErrors, []],
+    ['wrongSuffix', identityErrors, []],
+    ['wrongVolatile', identityErrors, []],
+    ['wrongNested', identityErrors, []],
+    ['unsignedHex', identityErrors, []],
+    ['unsignedOctal', identityErrors, []],
+    ['unsignedBinary', identityErrors, []],
+    ['explicitWide', identityErrors, []],
+    ['forbiddenConst', identityErrors, []],
+    ['forbiddenVolatile', identityErrors, []],
+    ['forbiddenBoth', identityErrors, []],
+    ['namesake', identityErrors, []],
     ['outerFriend', selectionErrors, []],
     ['anonymousFriend', selectionErrors, []],
     ['signedInstead', selectionErrors, []],

@@ -84,7 +84,8 @@ describe('C++ member-lookup capture side-channel', () => {
         class Host { friend struct Peer; friend struct N::Auditor; };
       }
     `;
-    const parsed = extractParsedFile(cppProvider, source, file)!;
+    const parsed = extractParsedFile(cppProvider, source, file);
+    if (!parsed) throw new Error('missing class friendship fixture');
     const snapshot = JSON.parse(JSON.stringify(collectCppCaptureSideChannel(file)));
     const classFriends = [
       { childName: 'Host', childQualifiedName: 'N.Host', target: 'N::Peer' },
@@ -316,7 +317,8 @@ describe('C++ member-lookup capture side-channel', () => {
     const source = `struct D : api::Base< int >, Other<>, Plain,
       Letters< ' ', /* delimiter */ ',' >, Text< sizeof("a ::  b") >,
       Raw< sizeof(R"tag(a"  b)tag") > {};`;
-    const parsed = extractParsedFile(cppProvider, source, file)!;
+    const parsed = extractParsedFile(cppProvider, source, file);
+    if (!parsed) throw new Error('missing template base fixture');
     const copy = structuredClone({
       ...parsed,
       captureSideChannel: collectCppCaptureSideChannel(file),

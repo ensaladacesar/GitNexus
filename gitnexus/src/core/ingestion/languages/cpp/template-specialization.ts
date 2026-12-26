@@ -103,6 +103,10 @@ const SQUEEZED_FUNDAMENTAL_NAMES: ReadonlySet<string> = new Set([
   'nullptr_t',
 ]);
 
+// A written base or qualifier retains token boundaries. Only metadata
+// with whitespace removed can require recovery of a squeezed cv prefix.
+type TemplateSpelling = ReadonlySet<string> | 'source';
+
 /**
  * Parse a C++ template-argument type/value spelling into a structured term.
  * Returns `null` for dependent member types (`typename T::U`), `decltype(...)`,
@@ -110,10 +114,11 @@ const SQUEEZED_FUNDAMENTAL_NAMES: ReadonlySet<string> = new Set([
  *
  * `knownParamNames` enables exact recovery of whitespace-squeezed declaration
  * tokens (`def.templateArguments` stores `'constT*'` for `S<const T*>`).
+ * Pass `'source'` for intact spellings, where `constT` is one identifier.
  */
 export function parseCppTypeTerm(
   raw: string,
-  knownParamNames?: ReadonlySet<string>,
+  knownParamNames?: TemplateSpelling,
 ): CppTypeTerm | null {
   const trimmed = raw.trim();
   if (trimmed.length === 0) return null;
@@ -127,10 +132,7 @@ export function parseCppTypeTerm(
   return parseDeclaratorTerm(trimmed, knownParamNames);
 }
 
-function parseDeclaratorTerm(
-  text: string,
-  knownParamNames?: ReadonlySet<string>,
-): CppTypeTerm | null {
+function parseDeclaratorTerm(text: string, knownParamNames?: TemplateSpelling): CppTypeTerm | null {
   const s = text.trim();
   if (s.length === 0) return null;
 
@@ -158,7 +160,7 @@ function parseDeclaratorTerm(
   return parseBaseTerm(s, knownParamNames);
 }
 
-function parseArrayTerm(s: string, knownParamNames?: ReadonlySet<string>): CppTypeTerm | null {
+function parseArrayTerm(s: string, knownParamNames?: TemplateSpelling): CppTypeTerm | null {
   const openIdx = findMatchingOpenBracket(s, s.length - 1);
   if (openIdx <= 0) return null;
   const boundRaw = s.slice(openIdx + 1, -1).trim();
@@ -167,7 +169,8 @@ function parseArrayTerm(s: string, knownParamNames?: ReadonlySet<string>): CppTy
   if (
     boundRaw.length > 0 &&
     !VALID_SIMPLE_NAME_RE.test(boundRaw) &&
-    !splitIntegerArgument(boundRaw)
+    !splitIntegerArgument(boundRaw) &&
+    !characterId(boundRaw, false)
   ) {
     return null;
   }
@@ -194,7 +197,7 @@ function peelTrailingPointer(text: string): { rest: string; cv: ReadonlySet<CvFl
   return { rest, cv: cv.size === 0 ? EMPTY_CV : cv };
 }
 
-function parseBaseTerm(text: string, knownParamNames?: ReadonlySet<string>): CppTypeTerm | null {
+function parseBaseTerm(text: string, knownParamNames?: TemplateSpelling): CppTypeTerm | null {
   const { core, cv: baseCv } = extractTopLevelSpecifiers(text, knownParamNames);
   if (core.length === 0) return null;
   const cv = baseCv;
@@ -233,7 +236,7 @@ function parseTemplateApplication(
   ltIdx: number,
   qualifier: string,
   cv: ReadonlySet<CvFlag>,
-  knownParamNames?: ReadonlySet<string>,
+  knownParamNames?: TemplateSpelling,
 ): CppTypeTerm | null {
   if (!tail.endsWith('>')) return null;
   const name = tail.slice(0, ltIdx).trim();
@@ -252,7 +255,7 @@ function parseTemplateApplication(
 
 function extractTopLevelSpecifiers(
   text: string,
-  knownParamNames?: ReadonlySet<string>,
+  knownParamNames?: TemplateSpelling,
 ): {
   core: string;
   cv: ReadonlySet<CvFlag>;
@@ -293,7 +296,7 @@ function extractTopLevelSpecifiers(
   // Recover squeezed cv prefixes/suffixes (`constT`, `constint`, `conststd::string`)
   // emitted by `scope-extractor`'s whitespace-squeezed `templateArguments`.
   let core = kept.join(' ').trim();
-  if (!core.includes(' ')) {
+  if (knownParamNames !== 'source' && !core.includes(' ')) {
     core = peelSqueezedCv(core, cv, knownParamNames);
   }
 
