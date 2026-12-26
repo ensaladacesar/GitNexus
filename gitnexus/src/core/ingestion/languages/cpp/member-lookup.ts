@@ -538,7 +538,12 @@ export function cppMatchesClassTemplate(
     wanted,
   });
   if (!path || !candidates || !shapes) return path;
-  const selected = specializedBase(target, candidates, wanted, argumentsOf, shapes);
+  const selected = specializedBase(
+    target,
+    candidates,
+    { wanted, argumentsOf, shapes },
+    cppTemplateParameterKind,
+  );
   return selected && { ...path, selected };
 }
 
@@ -815,7 +820,10 @@ export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string):
     // Include forward and out-of-namespace specializations, even if the
     // parser emits no class definition for this scope.
     const name = node.childForFieldName('name')?.text;
-    if (name?.includes('<')) return record(node, qualifiedTypeName(name), { specialization: true });
+    if (name?.includes('<')) {
+      const parameterKinds = templateParameterFacts(node.parent, '')?.parameterKinds;
+      return record(node, qualifiedTypeName(name), { specialization: true, parameterKinds });
+    }
     if (!body) return;
     const facts = templateParameterFacts(node.parent, childName);
     if (facts) return record(node, childName, facts);

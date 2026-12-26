@@ -921,6 +921,7 @@ export function matchCppTemplateSpecializations(
   wantedArgs: readonly string[],
   context: { readonly scopeId: ScopeId; readonly scopes: ScopeResolutionIndexes },
   kinds?: ParameterKinds,
+  bind?: (args: readonly CppTypeTerm[]) => readonly SymbolDefinition[] | 'ambiguous',
 ): readonly SymbolDefinition[] | 'ambiguous' {
   if (candidates.length === 0 || wantedArgs.length === 0) return [];
 
@@ -936,6 +937,7 @@ export function matchCppTemplateSpecializations(
     parsedWanted.push(parsed);
   }
 
+  if (bind) return bind(parsedWanted);
   return matchCppSpecializationTerms(candidates, parsedWanted, (def, params) => {
     if (def.templateArguments?.length !== parsedWanted.length) return;
     return specializationPatterns(specializationArguments(def.templateArguments, kinds), params);

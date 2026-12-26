@@ -1257,6 +1257,55 @@ describe('C++ type-alias qualified calls', () => {
     `,
   });
 
+  const valueErrors = useFixture('cpp-template-value-errors', {
+    'main.cpp': `
+      // [expr.unary.op] The converted value and the deduced type both matter.
+      template<unsigned long long N> struct Count { void run(); };
+      struct Wide : Count<-4294967296u> {};
+      struct Narrow : Count<0> {};
+      struct One : Count<-4294967295u> {};
+      void wide(Wide& v) { v.Count<0>::run(); }
+      void zero(Narrow& v) { v.Count<-4294967296u>::run(); }
+      void narrow(One& v) { v.Count<18446744069414584321ull>::run(); }
+      template<auto N> struct Auto { void run(); };
+      struct Large : Auto<-18446744073709551615u> {};
+      struct Small : Auto<1u> {};
+      void large(Large& v) { v.Auto<1u>::run(); }
+      void small(Small& v) { v.Auto<-18446744073709551615u>::run(); }
+
+      // [temp.spec.partial] A specialization hides the primary's member.
+      template<int N> struct Value {};
+      template<int N> using Alias = Value<N>;
+      template<class T> struct Base { void run(); };
+      template<int N> struct Base<Alias<N>> {};
+      struct Tagged : Base<Value<1>> {};
+      using Selected = Base<Value<1>>;
+      void byBase(Tagged& v) { v.Base<Value<1>>::run(); }
+      void byPattern(Tagged& v) { v.Base<Alias<1>>::run(); }
+      void byInstance(Base<Value<1>>& v) { v.run(); }
+      void byAlias(Selected& v) { v.run(); }
+      void qualified(Tagged& v) { v.Selected::run(); }
+      void wrongBase(Tagged& v) { v.Base<int>::run(); }
+      template<int N> using Rebound = Base<Alias<N>>;
+      void rebound(Rebound<3> v) { v.run(); }
+
+      template<int N> using Again = Alias<N>;
+      void byArgument(Base<Again<2>>& v) { v.run(); }
+      template<class T> struct Pick { void run(); };
+      template<int N> struct Pick<Value<N>> {};
+      void argument(Pick<Alias<0>>& v) { v.run(); }
+      template<auto N> struct Deduced { void run(); };
+      template<> struct Deduced<1u> {};
+      void deduced(Deduced<1u>& v) { v.run(); }
+      template<> struct Deduced<-18446744073709551615u> {};
+      void promoted(Deduced<-18446744073709551615ul>& v) { v.run(); }
+      template<> struct Deduced<18446744069414584320ul> {};
+      void wrapped(Deduced<-4294967296u>& v) { v.run(); }
+      void noSuffix(Deduced<-0xffffffffffffffff>& v) { v.run(); }
+      void longHex(Deduced<0xffffffff00000000L>& v) { v.run(); }
+    `,
+  });
+
   const impl = 'Method:main.cpp:Impl.run#0';
   const api = 'Method:main.cpp:api.Impl.run#0';
   const header = 'Method:api.h:api.Impl.run#0';
@@ -1531,6 +1580,25 @@ describe('C++ type-alias qualified calls', () => {
     ['duplicateStatic', introductionErrors, []],
     ['missingIntroducedArgument', introductionErrors, []],
     ['missingThroughTemplate', introductionErrors, []],
+    ['wide', valueErrors, []],
+    ['zero', valueErrors, []],
+    ['narrow', valueErrors, []],
+    ['large', valueErrors, []],
+    ['small', valueErrors, []],
+    ['byBase', valueErrors, []],
+    ['byPattern', valueErrors, []],
+    ['byInstance', valueErrors, []],
+    ['byAlias', valueErrors, []],
+    ['qualified', valueErrors, []],
+    ['wrongBase', valueErrors, []],
+    ['rebound', valueErrors, []],
+    ['byArgument', valueErrors, []],
+    ['argument', valueErrors, []],
+    ['deduced', valueErrors, []],
+    ['promoted', valueErrors, []],
+    ['wrapped', valueErrors, []],
+    ['noSuffix', valueErrors, []],
+    ['longHex', valueErrors, []],
     ['inspectBase', accessErrors, []],
     ['inspect', accessErrors, []],
     ['base', accessErrors, []],

@@ -58,6 +58,7 @@ import { cppConstraintCompatibility } from './constraint-filter.js';
 import {
   cppAliasFieldOwner,
   cppAliasReceiverOwner,
+  cppAliasSpecializationMatcher,
   cppQualifiedMemberOwner,
   cppUniqueUsingBase,
   cppAccessCaller,
@@ -200,7 +201,8 @@ export const cppScopeResolver: ScopeResolver = {
     const kinds = primary?.declarationRange
       ? cppTypeNameAt(primary.filePath, primary.declarationRange)?.parameterKinds
       : undefined;
-    return matchCppTemplateSpecializations(candidates, wanted, context, kinds);
+    const bind = primary && cppAliasSpecializationMatcher(primary, candidates, wanted, context);
+    return matchCppTemplateSpecializations(candidates, wanted, context, kinds, bind);
   },
 
   buildMro: buildCppMemberLookupMro,

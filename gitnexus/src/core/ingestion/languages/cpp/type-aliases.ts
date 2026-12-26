@@ -46,7 +46,7 @@ import {
   type ArgumentShapes,
   type BoundTemplate,
 } from './base-template-arguments.js';
-import { parseCppTypeTerm } from './template-specialization.js';
+import { parseCppTypeTerm, type CppTypeTerm } from './template-specialization.js';
 import {
   bindCppClassFriends,
   type CppAccessContext,
@@ -1319,6 +1319,54 @@ function matchesAliasArguments(
   return true;
 }
 
+function templateBindings(
+  index: AliasIndex,
+  site: { readonly inScope: ScopeId; readonly atRange?: Position },
+) {
+  const shapes: ArgumentShapes = new Map();
+  const argumentsOf = templateArgumentKeys(
+    index.scopes,
+    (name, origin, role) => templateArgumentName(name, origin, site, index, role),
+    cppTemplateParameterKind,
+    shapes,
+  );
+  return { shapes, argumentsOf };
+}
+
+// A direct receiver such as Box<Value<1>> can match Box<Alias<N>>.
+// Only build substitution state for a concrete use that can involve an alias.
+export function cppAliasSpecializationMatcher(
+  primary: SymbolDefinition,
+  candidates: readonly SymbolDefinition[],
+  wanted: readonly string[],
+  { scopeId, scopes }: { readonly scopeId: ScopeId; readonly scopes: ScopeResolutionIndexes },
+) {
+  if (candidates.length < 2) return;
+  const index = byPass.get(scopes);
+  if (!index?.names.size) return;
+  const mentionsAlias = (arg: string) =>
+    index.names.has(arg) || arg.match(/[A-Za-z_]\w*/g)?.some((name) => index.names.has(name));
+  if (
+    !wanted.some(mentionsAlias) &&
+    !candidates.some((def) => def.templateArguments?.some(mentionsAlias))
+  )
+    return;
+  return (terms: readonly CppTypeTerm[]) => {
+    const bindings = templateBindings(index, { inScope: scopeId });
+    const args = bindings.argumentsOf(primary, terms);
+    if (!args) return 'ambiguous' as const;
+    const specs = candidates.filter((def) => def.templateArguments);
+    const selected = specializedBase(
+      primary,
+      specs,
+      { ...bindings, wanted: args },
+      cppTemplateParameterKind,
+    );
+    if (!selected) return 'ambiguous' as const;
+    return selected === primary ? [] : [selected];
+  };
+}
+
 // A dependent alias must be substituted at each application. Argument names
 // belong to the caller. Names in the type-id belong to the declaration.
 function instantiateAlias(
@@ -1329,14 +1377,10 @@ function instantiateAlias(
 ) {
   if (!def.declaredType) return;
   const { index } = use;
-  const site = { inScope: scope.id, atRange: use.point };
-  const shapes: ArgumentShapes = new Map();
-  const argumentsOf = templateArgumentKeys(
-    index.scopes,
-    (name, origin, role) => templateArgumentName(name, origin, site, index, role),
-    cppTemplateParameterKind,
-    shapes,
-  );
+  const { shapes, argumentsOf } = templateBindings(index, {
+    inScope: scope.id,
+    atRange: use.point,
+  });
   const actual = written ? argumentsOf(def, written) : undefined;
   if (written && !actual) return;
   const result = argumentsOf(undefined, '<' + def.declaredType + '>', def, actual);
@@ -1403,13 +1447,7 @@ function aliasSpecialization(
   // For d.A::f the inheritance walk needs the primary and the substituted
   // arguments. A = Pointer<int> can designate Box<int*>, not Box<int>.
   if (!specs) return { ...binding, applied };
-  const selected = specializedBase(
-    target,
-    specs,
-    applied.wanted,
-    applied.argumentsOf,
-    applied.shapes,
-  );
+  const selected = specializedBase(target, specs, applied, cppTemplateParameterKind);
   return selected && { ...binding, target: selected };
 }
 

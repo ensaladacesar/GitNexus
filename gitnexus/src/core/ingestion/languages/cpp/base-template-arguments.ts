@@ -20,6 +20,7 @@ import {
 // An argument comes from the object declaration, a base specifier, or the
 // qualifier at the call site (no origin). Each has a different lookup scope.
 type Origin = TypeRef | SymbolDefinition | undefined;
+type ParameterKindOf = (owner: SymbolDefinition, index: number) => CppParameterKind | undefined;
 // A compound alias must be expanded where it was declared, in the same
 // interning table as the written template arguments.
 export type ResolveArgument = (
@@ -105,7 +106,7 @@ function qualifiedName(term: Extract<CppTypeTerm, { name: string }>) {
 export function templateArgumentKeys(
   scopes: ScopeResolutionIndexes,
   resolve: ResolveArgument,
-  parameterKind: (owner: SymbolDefinition, index: number) => CppParameterKind | undefined,
+  parameterKind: ParameterKindOf,
   shapes?: ArgumentShapes,
 ) {
   let compounds: Map<string, string> | undefined;
@@ -321,15 +322,18 @@ function argumentTerms(args: ArgumentList, shapes: ArgumentShapes) {
 export function specializedBase(
   primary: SymbolDefinition,
   candidates: readonly SymbolDefinition[],
-  wanted: ArgumentList,
-  argumentsOf: ReturnType<typeof templateArgumentKeys>,
-  shapes: ArgumentShapes,
+  { wanted, argumentsOf, shapes }: BoundTemplate,
+  parameterKind: ParameterKindOf,
 ) {
   const terms = argumentTerms(wanted, shapes);
   if (!terms) return;
   let incomplete = false;
   const match = matchCppSpecializationTerms(candidates, terms, (def, paramNames) => {
-    const params = def.typeParameters?.map(({ name }) => ({ id: name, cv: 'none' as const }));
+    // A pattern variable keeps its kind when an alias substitutes it.
+    const params = def.typeParameters?.map(({ name }, i): Argument => {
+      const kind = parameterKind(def, i);
+      return { id: name, cv: 'none', isValue: kind && kind !== 'type' ? true : undefined };
+    });
     // Declaration arguments can have whitespace removed (constT*).
     // Parse them with the specialization's own parameter names.
     const list = def.templateArguments && specializationPatterns(def.templateArguments, paramNames);
